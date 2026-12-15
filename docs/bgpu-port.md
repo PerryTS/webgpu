@@ -2,8 +2,7 @@
 
 The binding's GPU layer is [bgpu](https://github.com/Bloom-Engine/engine/tree/main/native/bgpu), the Bloom
 engine's own GPU layer, instead of wgpu. bgpu's API follows wgpu 29's names, so `Cargo.toml` imports it under the
-name `wgpu` (`wgpu = { package = "bgpu", … }`: engine main for now, for #509 and #510, until the next published
-version), and the port reads as a diff of API differences, not renames.
+name `wgpu` (`wgpu = { package = "bgpu", version = "=0.1.0-alpha.3" }`, from crates.io), and the port reads as a diff of API differences, not renames.
 The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engine), sections 6 to 8. Its two
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
@@ -49,13 +48,14 @@ Vulkan on any target (in the app's `perry.toml`: `[native-library."@perryts/webg
 - **Vulkan on macOS (MoltenVK):** all nine headless examples print PASS. This found a binding bug Metal hid: a
   pipeline without `multisample` had sample mask 0, which Vulkan honours by drawing nothing.
 - **Windows (Direct3D 12):** all nine print PASS on an AMD Radeon 760M under Windows 11, cross-compiled from macOS
-  (#7). The `.exe`s import `d3d12.dll`, `dxgi.dll`, system DLLs and `VCRUNTIME140.dll`. bgpu's Direct3D 12 and
-  Vulkan adapters don't offer `depth32float-stencil8` yet (reported), so `features` skips it there.
+  (#7). The `.exe`s import `d3d12.dll`, `dxgi.dll`, system DLLs and `VCRUNTIME140.dll`. That run was on the git pin
+  before alpha.3; alpha.3 adds `depth32float-stencil8` on Direct3D 12 and Vulkan, which links but has not run on
+  Windows yet.
 - **Linux (Vulkan):** all nine print PASS, cross-compiled for `linux-aarch64` and run in an Ubuntu 24.04 VM on Mesa's
   lavapipe (Vulkan 1.4). This found a binding hang the Mac hid; see below.
 - **Android (Vulkan):** all nine print PASS on the Pixel 8 emulator (Android 15, arm64). An Android program starts
   through perry's app shell, so each example ran inside a small `perry/ui` app; `console.log` goes to logcat under the
-  tag `Perry`. The emulator offers no ETC2 or depth32float-stencil8, so `features` skips them.
+  tag `Perry`. The emulator offers no ETC2, so `features` skips it.
 - **The hang:** perry-ffi's `with_handle` keeps the handle table's shard locked while its closure runs, and
   `register_handle` writes to the same table. The binding created objects inside the parent's lookup, which hung
   whenever the new id fell in the parent's shard: within a few objects on a 4-core VM, rarely on a many-core Mac. New
