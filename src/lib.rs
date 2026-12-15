@@ -173,6 +173,17 @@ impl WGPUCommandEncoder {
 
     /// The encoder for a pass to own, leaving the slot locked; or `None`
     /// after reporting, as `open`.
+    /// A command the binding refuses: a validation error, and the encoder
+    /// is invalid from here on, so its finish gives no command buffer.
+    fn invalidate(&self, slot: &mut EncoderSlot, why: String) {
+        self.1.report_validation_error(why);
+        if matches!(slot, EncoderSlot::Locked { .. }) {
+            *slot = EncoderSlot::Locked { misused: true };
+        } else if matches!(slot, EncoderSlot::Open(_)) {
+            *slot = EncoderSlot::Invalid;
+        }
+    }
+
     fn take_for_pass(&self, slot: &mut EncoderSlot, call: &str) -> Option<CommandEncoder> {
         if !matches!(slot, EncoderSlot::Open(_)) {
             self.open(slot, call);
@@ -335,7 +346,9 @@ pub struct WGPUCommandBuffer(pub Mutex<Option<CommandBuffer>>);
 pub struct WGPUTexture(pub wgpu::Texture);
 pub struct WGPUTextureView(pub wgpu::TextureView);
 pub struct WGPUSampler(pub wgpu::Sampler);
-pub struct WGPUQuerySet(pub wgpu::QuerySet);
+/// A query set and whether `destroy()` was called. bgpu's destroy frees
+/// nothing early for query sets, so the binding refuses later use itself.
+pub struct WGPUQuerySet(pub wgpu::QuerySet, pub std::sync::atomic::AtomicBool);
 
 // ════════════════════════════════════════════════════════════════════
 // Adapter / Device / Queue
@@ -2812,8 +2825,12 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
         }
         None => None,
     };
+    let mut occlusion_destroyed = false;
     let occlusion_qs_ptr = match desc.occlusion_query_set {
-        Some(h) => with_handle::<WGPUQuerySet, _, _>(h, |q| &q.0 as *const wgpu::QuerySet),
+        Some(h) => with_handle::<WGPUQuerySet, _, _>(h, |q| {
+            occlusion_destroyed = q.1.load(std::sync::atomic::Ordering::Acquire);
+            &q.0 as *const wgpu::QuerySet
+        }),
         None => None,
     };
 
@@ -2874,6 +2891,10 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
 
     with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
+        if occlusion_destroyed && ce.open(&mut slot, "beginRenderPass").is_some() {
+            ce.invalidate(&mut slot, "beginRenderPass: the occlusion query set is destroyed".into());
+            return 0;
+        }
         let Some(encoder) = ce.take_for_pass(&mut slot, "beginRenderPass") else {
             return 0;
         };
@@ -3244,16 +3265,20 @@ pub unsafe extern "C" fn js_webgpu_device_create_query_set(
             ty,
             count: desc.count,
         });
-        register_handle(WGPUQuerySet(qs))
+        register_handle(WGPUQuerySet(qs, std::sync::atomic::AtomicBool::new(false)))
     }))
     .unwrap_or(0)
 }
 
-/// `querySet.destroy()` — release. Idempotent.
+/// `querySet.destroy()` — the handle stays, as WebGPU's object does; a
+/// later use of it is a validation error and invalidates its encoder.
+/// Idempotent.
 #[no_mangle]
 pub extern "C" fn js_webgpu_query_set_destroy(query_set_handle: Handle) {
-    let _ = take_handle::<WGPUQuerySet>(query_set_handle);
-    drop_handle(query_set_handle);
+    let _ = with_handle::<WGPUQuerySet, _, _>(query_set_handle, |q| {
+        q.1.store(true, std::sync::atomic::Ordering::Release);
+        guarded((), || q.0.destroy());
+    });
 }
 
 /// `encoder.resolveQuerySet(querySet, firstQuery, queryCount, destination, destinationOffset)`.
@@ -3268,6 +3293,16 @@ pub extern "C" fn js_webgpu_command_encoder_resolve_query_set(
 ) {
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
+        if ce.open(&mut slot, "resolveQuerySet").is_none() {
+            return;
+        }
+        let destroyed = with_handle::<WGPUQuerySet, _, _>(query_set, |qs| {
+            qs.1.load(std::sync::atomic::Ordering::Acquire)
+        });
+        if destroyed == Some(true) {
+            ce.invalidate(&mut slot, "resolveQuerySet: the query set is destroyed".into());
+            return;
+        }
         let Some(encoder) = ce.open(&mut slot, "resolveQuerySet") else { return };
         let _ = with_handle::<WGPUQuerySet, _, _>(query_set, |qs| {
             let _ = with_handle::<WGPUBuffer, _, _>(destination, |b| {

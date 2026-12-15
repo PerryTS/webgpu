@@ -23,6 +23,9 @@ import {
   renderPipelineGetBindGroupLayout,
   deviceCreateBindGroup,
   deviceCreateCommandEncoder,
+  computePassSetPipeline,
+  computePassDispatchWorkgroups,
+  queueSubmit,
   commandEncoderBeginComputePass,
   computePassEnd,
   commandEncoderCopyBufferToBuffer,
@@ -30,7 +33,7 @@ import {
 } from "@perryts/webgpu";
 
 const adapter = await requestAdapter();
-const { device } = await adapterRequestDevice(adapter);
+const { device, queue } = await adapterRequestDevice(adapter);
 
 let failed = 0;
 function check(name: string, popped: string, wantError: boolean): void {
@@ -145,6 +148,20 @@ commandEncoderCopyBufferToBuffer(fine, src, 0, dst, 0, 16);
 const buffer = commandEncoderFinish(fine);
 check("pass, then copy, then finish", await devicePopErrorScope(device), false);
 if ((buffer as unknown as number) === 0) failed++;
+
+// 4e. A pipeline that failed to build, set in a pass: a validation error,
+//     and the command buffer is refused at submit (bgpu #484).
+devicePushErrorScope(device, "validation");
+const failedPipeline = deviceCreateComputePipeline(device, { layout: "auto", compute: { module: bad } });
+await devicePopErrorScope(device);
+devicePushErrorScope(device, "validation");
+const withFailed = deviceCreateCommandEncoder(device);
+const failedPass = commandEncoderBeginComputePass(withFailed);
+computePassSetPipeline(failedPass, failedPipeline);
+computePassDispatchWorkgroups(failedPass, 1);
+computePassEnd(failedPass);
+queueSubmit(queue, JSON.stringify([commandEncoderFinish(withFailed)]));
+check("set a pipeline that failed to build", await devicePopErrorScope(device), true);
 
 // 5. An error no scope catches: reported on the console, and we go on.
 deviceCreateComputePipeline(device, { layout: "auto", compute: { module: bad } });

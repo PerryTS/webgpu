@@ -21,6 +21,12 @@ import {
   bufferUnmap,
   bufferDestroy,
   textureDestroy,
+  textureCreateView,
+  deviceCreateQuerySet,
+  querySetDestroy,
+  commandEncoderResolveQuerySet,
+  commandEncoderBeginRenderPass,
+  renderPassEnd,
   devicePushErrorScope,
   devicePopErrorScope,
 } from "@perryts/webgpu";
@@ -126,7 +132,37 @@ function copy(src: any, dst: any): number {
   check("copy from a destroyed texture", await devicePopErrorScope(device), true);
 }
 
-// 6. destroy() twice is fine.
+// 6. A destroyed query set: resolving it, or a render pass counting into
+//    it, is a validation error, and the encoder gives no command buffer.
+{
+  const qs = deviceCreateQuerySet(device, { type: "occlusion", count: 1 });
+  const dst = deviceCreateBuffer(device, { size: 256, usage: GPUBufferUsage.QUERY_RESOLVE });
+  querySetDestroy(qs);
+  devicePushErrorScope(device, "validation");
+  const enc = deviceCreateCommandEncoder(device);
+  commandEncoderResolveQuerySet(enc, qs, 0, 1, dst, 0);
+  const cb = commandEncoderFinish(enc) as unknown as number;
+  check("resolve a destroyed query set", await devicePopErrorScope(device), true);
+  if (cb !== 0) failed++;
+
+  const target = deviceCreateTexture(device, {
+    size: { width: 4, height: 4 },
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+  devicePushErrorScope(device, "validation");
+  const enc2 = deviceCreateCommandEncoder(device);
+  const pass = commandEncoderBeginRenderPass(enc2, {
+    colorAttachments: [{ view: textureCreateView(target), loadOp: "clear", storeOp: "store" }],
+    occlusionQuerySet: qs,
+  });
+  renderPassEnd(pass);
+  const cb2 = commandEncoderFinish(enc2) as unknown as number;
+  check("render pass counting into a destroyed query set", await devicePopErrorScope(device), true);
+  if (cb2 !== 0) failed++;
+}
+
+// 7. destroy() twice is fine.
 {
   const b = source();
   devicePushErrorScope(device, "validation");
