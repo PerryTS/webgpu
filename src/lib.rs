@@ -2177,7 +2177,7 @@ pub extern "C" fn js_webgpu_texture_destroy(texture_handle: Handle) {
     drop_handle(texture_handle);
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct SamplerDescriptor {
     #[serde(default)]
     label: Option<String>,
@@ -2202,6 +2202,24 @@ struct SamplerDescriptor {
     #[serde(rename = "maxAnisotropy", default = "default_one")]
     max_anisotropy: u32,
 }
+/// An omitted descriptor is the spec's defaults, the same as `{}`: a
+/// derived `Default` would give 0 where the serde defaults give
+/// `lodMaxClamp` 32 and `maxAnisotropy` 1.
+impl Default for SamplerDescriptor {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("every field has a default")
+    }
+}
+
+/// An omitted `multisample` is `{}`: count 1, mask all ones. A derived
+/// `Default` gave mask 0, which Vulkan honours by discarding every
+/// fragment (Metal ignores the mask at one sample).
+impl Default for MultisampleStateDesc {
+    fn default() -> Self {
+        serde_json::from_str("{}").expect("every field has a default")
+    }
+}
+
 fn default_lod_max() -> f32 {
     32.0
 }
@@ -2356,7 +2374,7 @@ fn default_stencil_mask() -> u32 {
     0xFFFF_FFFF
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct MultisampleStateDesc {
     #[serde(default = "default_one")]
     count: u32,
@@ -4774,6 +4792,14 @@ mod surface_view {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn omitted_descriptors_take_the_spec_defaults() {
+        let m = super::MultisampleStateDesc::default();
+        assert_eq!((m.count, m.mask, m.alpha_to_coverage_enabled), (1, !0u64, false));
+        let s = super::SamplerDescriptor::default();
+        assert_eq!((s.lod_min_clamp, s.lod_max_clamp, s.max_anisotropy), (0.0, 32.0, 1));
+    }
+
     use super::*;
 
     #[test]
