@@ -1,6 +1,6 @@
 # @perryts/webgpu
 
-Native [WebGPU](https://www.w3.org/TR/webgpu/) bindings — backed by [`wgpu`](https://github.com/gfx-rs/wgpu) — for the [Perry TypeScript-to-native compiler](https://github.com/PerryTS/perry).
+Native [WebGPU](https://www.w3.org/TR/webgpu/) bindings — backed by [bgpu](https://github.com/Bloom-Engine/engine/tree/main/native/bgpu), the Bloom engine's GPU layer (Metal, Vulkan, Direct3D 12) — for the [Perry TypeScript-to-native compiler](https://github.com/PerryTS/perry).
 
 ## What this is
 
@@ -10,7 +10,7 @@ The point of WebGPU as a Perry binding is **portability**: shaders + pipelines a
 
 This package contains:
 
-- `src/lib.rs` — the Rust crate wrapping `wgpu` and exporting `js_webgpu_*` `extern "C"` symbols
+- `src/lib.rs` — the Rust crate wrapping bgpu and exporting `js_webgpu_*` `extern "C"` symbols
 - `src/index.ts` — the TypeScript surface (functions + spec descriptor types + runtime constants like `GPUBufferUsage`)
 - `Cargo.toml` — staticlib build config consumed by the Perry linker
 - `package.json` — the `perry.nativeLibrary` manifest (60 functions)
@@ -170,10 +170,12 @@ queueSubmit(queue, JSON.stringify([commandEncoderFinish(enc)]));
 
 ## What's a "spec-faithful" binding
 
-WebGPU is a W3C spec. The wgpu crate is the canonical native implementation of that spec. This package is a **direct binding** to wgpu — every `js_webgpu_*` FFI function is a thin wrapper around the corresponding wgpu method. Two consequences:
+WebGPU is a W3C spec. This package is a **direct binding** to [bgpu](https://github.com/Bloom-Engine/engine/tree/main/native/bgpu), whose API follows wgpu's: every `js_webgpu_*` FFI function is a thin wrapper around the corresponding bgpu method. Two consequences:
 
 1. **Bring your shader from a browser**: WGSL is the same. Descriptor shapes (`GPUBufferDescriptor`, `GPURenderPipelineDescriptor`, …) are the same JSON-serialisable objects with identical field names. `GPUBufferUsage.STORAGE` is `0x80` here just like in the browser.
-2. **Wgpu's gotchas are the spec's gotchas**. If wgpu rejects an unaligned offset, this binding rejects too — we don't paper over the difference.
+2. **bgpu's rules are the binding's rules.** bgpu validates what keeps the GPU safe (limits, usage conflicts within a pass), not yet every rule of the spec.
+
+**On bgpu, today** ([docs/bgpu-port.md](docs/bgpu-port.md) lists every call): verified on macOS (Metal) only. Not available yet, and reported once per process when called: `setBlendConstant`, `setStencilReference`, occlusion queries, a render pipeline's `getBindGroupLayout`, MSAA `resolveTarget`, stencil load/store, `mappedAtCreation`, and write mapping.
 
 The one un-spec-y thing is the **flat function shape**: `deviceCreateBuffer(device, descriptor)` instead of `device.createBuffer(descriptor)`. Same arguments, just receiver-as-first-arg. A class wrapper that restores literal spec parity will land once Perry's compiler grows codegen support for class-method dispatch on registered handles (the "property/method tower used for Web Fetch handles" called out in [#571](https://github.com/PerryTS/perry/issues/571)).
 
@@ -190,14 +192,14 @@ The one un-spec-y thing is the **flat function shape**: `deviceCreateBuffer(devi
 - **Command encoder**: `beginComputePass` / `beginRenderPass` / `copyBufferToBuffer` / `copyBufferToTexture` / `copyTextureToBuffer` / `copyTextureToTexture` / `resolveQuerySet` / `finish`
 - **Queue**: `submit` / `writeBuffer` / `writeTexture` / `onSubmittedWorkDone` (real device-poll, not a stub)
 - **QuerySet**: `deviceCreateQuerySet` (occlusion + timestamp) / `querySetDestroy`
-- **Error scopes**: `devicePushErrorScope` / `devicePopErrorScope` (real wgpu errorScope wired through, returning `{type, message}` JSON)
+- **Error scopes**: `devicePushErrorScope` / `devicePopErrorScope` (bgpu's error scopes, returning `{type, message}` JSON; bgpu reports errors of creating objects)
 - **Surface (on-screen)**: `requestSurface` / `surfaceFromNativeView` / `surfaceGetViewPtr` / `surfaceGetPreferredFormat` / `surfaceConfigure` / `surfaceGetCurrentTexture` / `surfacePresent` / `surfaceUnconfigure` / `surfaceDrop` — render a swapchain into a perry-ui window
 
 ## On-screen surface
 
-WebGPU presents to a window through a swapchain. The browser hides this behind `canvas.getContext("webgpu")`; natively, wgpu builds a `Surface` from a platform window/view handle. Perry programs are headless by default, so the on-screen path rides on **perry-ui**: its `BloomView` widget ("render-surface host for an external GPU renderer") reserves a GPU-capable native view in the window and hands back the platform handle. `@perryts/webgpu` *wraps* that handle into a swapchain — it never creates windows itself, so compute / render-to-texture programs still link without dragging in the UI toolkit.
+WebGPU presents to a window through a swapchain. The browser hides this behind `canvas.getContext("webgpu")`; natively, bgpu builds a `Surface` from a platform window/view handle. Perry programs are headless by default, so the on-screen path rides on **perry-ui**: its `BloomView` widget ("render-surface host for an external GPU renderer") reserves a GPU-capable native view in the window and hands back the platform handle. `@perryts/webgpu` *wraps* that handle into a swapchain — it never creates windows itself, so compute / render-to-texture programs still link without dragging in the UI toolkit.
 
-The render loop is the spec's, plus one explicit `surfacePresent` (browsers present implicitly at task end; native wgpu needs the hand-back). A complete, runnable program is in [`examples/triangle-macos`](examples/triangle-macos/) — the shape is:
+The render loop is the spec's, plus one explicit `surfacePresent` (browsers present implicitly at task end; natively the frame is handed back explicitly). A complete, runnable program is in [`examples/triangle-macos`](examples/triangle-macos/) — the shape is:
 
 ```typescript
 import { App, BloomView, bloomViewGetNativeHandle, onFrame } from "perry/ui";
@@ -244,7 +246,7 @@ App({ title: "WebGPU Triangle", width: 800, height: 600, body: view });
 
 > **Main-thread note**: `onFrame` fires on perry-ui's main-thread frame pump, so each `getCurrentTexture` + `surfacePresent` blocks it on GPU/vsync sync. Render only as often as the image actually changes — a static scene can render a short burst and stop re-registering; the `CAMetalLayer` keeps showing the last presented frame and the UI stays responsive. (See the example.)
 
-`surfaceFromNativeView(ptr)` is the canonical seam, and the one a future "wrap an existing wgpu device" bloom entry point builds on (see below). `requestSurface({ width, height })` is the inverse — the binding allocates its *own* `NSView` and returns its pointer via `surfaceGetViewPtr` for the host to embed; it's macOS-only today, since other toolkits own view creation.
+`surfaceFromNativeView(ptr)` is the canonical seam, and the one a future "wrap an existing device" bloom entry point builds on (see below). `requestSurface({ width, height })` is the inverse — the binding allocates its *own* `NSView` and returns its pointer via `surfaceGetViewPtr` for the host to embed; it's macOS-only today, since other toolkits own view creation.
 
 ### Requirements
 
@@ -260,9 +262,9 @@ The ergonomic camelCase API (`requestAdapter`, not `js_webgpu_request_adapter`) 
 | Android  | — (the framework owns the `Surface`) | ✅ (`ANativeWindow*`) | Vulkan |
 | Linux    | — | ⏳ needs a display handle alongside the window (X11/Wayland) — follow-up | Vulkan |
 
-**macOS is verified end-to-end** — [`examples/triangle-macos`](examples/triangle-macos/) renders a live triangle into a perry-ui window. The other arms compile against their platform window handles but await on-device validation. Mobile and Windows invert view ownership (the toolkit/OS creates the view), so they go through `surfaceFromNativeView` with the toolkit's pointer rather than `requestSurface`. Linux still needs a richer entry point because a single pointer can't carry the X11/Wayland display connection wgpu also requires.
+**macOS is verified end-to-end** — [`examples/triangle-macos`](examples/triangle-macos/) renders a live triangle into a perry-ui window. The other arms compile against their platform window handles but await on-device validation. Mobile and Windows invert view ownership (the toolkit/OS creates the view), so they go through `surfaceFromNativeView` with the toolkit's pointer rather than `requestSurface`. Linux still needs a richer entry point because a single pointer can't carry the X11/Wayland display connection a Vulkan surface also requires.
 
-**Windows notes** ([PerryTS/perry#5812](https://github.com/PerryTS/perry/issues/5812)):
+**Windows notes** ([PerryTS/perry#5812](https://github.com/PerryTS/perry/issues/5812)), verified with the wgpu backend and not yet tried on bgpu's Direct3D 12:
 
 - **Adapter must be surface-compatible.** d3d12/vulkan reject `surfaceConfigure` unless the adapter was picked against the surface, so pass it: create the surface first, then `requestAdapter(surface)` (see the render example above). Metal doesn't care.
 - **Link libraries.** wgpu's d3d12/gl backends pull `D3DCompile` and `wgl*`; the manifest declares `d3dcompiler` + `opengl32` under `targets.windows.libs` so the link resolves (previously `LNK2019`). Perry ≥ the #5812 build also auto-appends these when a d3d12/vulkan backend is declared.
@@ -274,7 +276,7 @@ The ergonomic camelCase API (`requestAdapter`, not `js_webgpu_request_adapter`) 
 
 ## Bloom interop
 
-Out of scope for this version — every adapter/device is freshly allocated. The bloom-side hook is a future addition: bloom will expose its `wgpu::Device` + `wgpu::Queue` via a stable internal API, and `@perryts/webgpu` will gain a "wrap an existing device" entry point so a user can drop into raw WebGPU for a custom pass inside a bloom app. The surface side already has its half of that seam — `surfaceFromNativeView` wraps a view bloom hands over — so the remaining work is the device/queue adoption path.
+Out of scope for this version — every adapter/device is freshly allocated. The bloom-side hook is a future addition: bloom will expose its bgpu `Device` + `Queue` (the same types this binding now uses) via a stable internal API, and `@perryts/webgpu` will gain a "wrap an existing device" entry point so a user can drop into raw WebGPU for a custom pass inside a bloom app. The surface side already has its half of that seam — `surfaceFromNativeView` wraps a view bloom hands over — so the remaining work is the device/queue adoption path.
 
 ## Versioning
 

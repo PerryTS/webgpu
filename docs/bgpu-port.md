@@ -1,0 +1,85 @@
+# @perryts/webgpu on bgpu
+
+The binding's GPU layer is [bgpu](https://github.com/Bloom-Engine/engine/tree/main/native/bgpu), the Bloom
+engine's own GPU layer, instead of wgpu. bgpu's API follows wgpu 29's names, so `Cargo.toml` imports it under the
+name `wgpu` (`wgpu = { package = "bgpu", … }`), and the port reads as a diff of API differences, not renames.
+The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engine), sections 6 to 8. Its two
+layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
+against bgpu itself.
+
+**Verified:** `examples/triangle-macos` draws on Metal through bgpu (macOS, Apple silicon). Not built yet for
+any other target. bgpu picks Vulkan on Linux and Android and Direct3D 12 on Windows, and the binding's Windows
+surface code (the reparent rebind) has not been tried with them. The compute path (passes, mapping, readback) has
+no example and has not been run on a device.
+
+## Every wgpu call, against bgpu
+
+The 69 exported `js_webgpu_*` functions, grouped. "Same" means the call exists in bgpu with wgpu 29's shape.
+"Renamed" is a wgpu 22 → 29 difference, not a bgpu one.
+
+| Exported functions | wgpu calls | bgpu |
+|---|---|---|
+| `request_adapter` | `Instance::new`, `Instance::request_adapter` | Same. `InstanceDescriptor::new_without_display_handle()`; the result is a `Result` (renamed). `compatible_surface` is ignored on Metal. |
+| `adapter_request_device` | `Adapter::request_device` | Same, one argument; `experimental_features` (renamed). |
+| `adapter_drop`, `device_destroy` | drop | Drop. **No `Device::destroy` and no device loss** (gap 2). |
+| `device_create_buffer` | `Device::create_buffer` | Same, but **`mapped_at_creation: true` is an `assert!` on Metal** (gap 1). |
+| `buffer_destroy` | drop | Drop. **No `Buffer::destroy`** (gap 7). |
+| `buffer_map_async` | `BufferSlice::map_async` | Exists. **Calls back when all work submitted so far is done, not when the buffer is free; the mode is ignored** (gap 1). |
+| `buffer_get_mapped_range` | `BufferSlice::get_mapped_range` | Exists, **read only: `assert!`s `MAP_READ`; no `get_mapped_range_mut`** (gap 1). |
+| `buffer_unmap` | `Buffer::unmap` | **A no-op; no mapping states** (gap 1). |
+| `device_create_shader_module` | `Device::create_shader_module` | Same. |
+| `device_create_bind_group_layout`, `device_create_bind_group`, `device_create_sampler`, `device_create_texture`, `texture_create_view` | `Device::create_*`, `Texture::create_view` | Same (`TextureViewDescriptor::usage`, `MipmapFilterMode`: renamed). |
+| `device_create_pipeline_layout` | `Device::create_pipeline_layout` | Same (`&[Option<&BindGroupLayout>]`, `immediate_size`: renamed). |
+| `device_create_compute_pipeline`, `…_async`, `compute_pipeline_get_bind_group_layout` | `Device::create_compute_pipeline`, `ComputePipeline::get_bind_group_layout` | Same. Async creation runs the sync call on a worker. |
+| `device_create_render_pipeline`, `…_async` | `Device::create_render_pipeline` | Same, but **a stencil state is an `assert!` on Metal** ("no native stencil yet", gap 6). |
+| `render_pipeline_get_bind_group_layout` | `RenderPipeline::get_bind_group_layout` | **Missing** (gap 3). Returns `0` and says so. |
+| `device_create_command_encoder`, `command_encoder_finish` | `Device::create_command_encoder`, `CommandEncoder::finish` | Same. |
+| `command_encoder_begin_compute_pass`, `compute_pass_set_pipeline`, `…_set_bind_group`, `…_set_bind_group_dyn`, `…_dispatch_workgroups`, `…_end` | `CommandEncoder::begin_compute_pass` + `ComputePass::forget_lifetime`, the pass's calls | The calls are the same. **No `forget_lifetime`** (gap 8): the binding records the pass and replays it into a bgpu pass at `end`. |
+| `command_encoder_begin_render_pass`, `render_pass_end` | `CommandEncoder::begin_render_pass(&RenderPassDescriptor)` + `forget_lifetime` | **bgpu's own shape:** `begin_render(&RenderTargets)` with `ColorTarget` / `DepthTarget`. Recorded and replayed as for compute. **Missing from `RenderTargets`:** `resolve_target` (MSAA resolve), stencil load/store, read-only depth/stencil, `occlusion_query_set` (gaps 4, 5, 6). |
+| `render_pass_set_pipeline`, `…_set_bind_group`, `…_set_bind_group_dyn`, `…_set_vertex_buffer`, `…_set_index_buffer`, `…_draw`, `…_draw_indexed`, `…_set_viewport`, `…_set_scissor_rect` | `RenderPass::*` | Same. |
+| `render_pass_set_blend_constant` | `RenderPass::set_blend_constant` | **Missing** (gap 5). Ignored; says so once. |
+| `render_pass_set_stencil_reference` | `RenderPass::set_stencil_reference` | **Missing** (gap 6). Ignored; says so once. |
+| `render_pass_begin_occlusion_query`, `…_end_occlusion_query` | `RenderPass::{begin,end}_occlusion_query` | **Missing** (gap 4). Ignored; says so once. |
+| `device_create_query_set`, `query_set_destroy`, `command_encoder_resolve_query_set` | `Device::create_query_set`, `CommandEncoder::resolve_query_set` | Same for timestamps. **`QueryType::Occlusion` is an `assert!` on Metal ("only timestamps")** (gap 4). |
+| `command_encoder_copy_buffer_to_buffer`, `…_copy_buffer_to_texture`, `…_copy_texture_to_buffer`, `…_copy_texture_to_texture`, `queue_write_texture` | `CommandEncoder::copy_*`, `Queue::write_texture` | Same (`TexelCopyTextureInfo`, `TexelCopyBufferInfo`, `TexelCopyBufferLayout`: renamed). |
+| `queue_submit`, `queue_write_buffer`, `queue_on_submitted_work_done`, `device_poll` | `Queue::submit`, `Queue::write_buffer`, `Queue::on_submitted_work_done`, `Device::poll` | Same (`PollType`: renamed). |
+| `device_push_error_scope`, `device_pop_error_scope` | `Device::push_error_scope`, `Device::pop_error_scope` | **Different model:** `push_error_scope` returns a guard popped by value, the guard's type (`ErrorScope`) is not exported, and scopes are per thread. The binding keeps each guard as the closure that pops it (gap 2). |
+| `request_surface`, `surface_from_native_view` | `Instance::create_surface_unsafe` | Same (`raw_display_handle` is an `Option`: renamed). |
+| `surface_get_view_ptr`, `surface_get_preferred_format` | `Surface::get_capabilities` | Same. bgpu lists `bgra8unorm` before `bgra8unorm-srgb`, so the preferred format is now `bgra8unorm`, as browsers report on macOS. |
+| `surface_configure`, `surface_get_current_texture`, `surface_present`, `surface_unconfigure`, `surface_drop` | `Surface::configure`, `Surface::get_current_texture`, `SurfaceTexture::present` | Same (`CurrentSurfaceTexture`: renamed). bgpu answers `Occluded` while the view is not on screen; the binding returns `0`, the retry contract the examples already handle. |
+
+## The gaps, for bgpu
+
+Numbered as RFC 0004 section 6 orders them. None of these is patched in the engine from here.
+
+1. **Buffer mapping.** `mapped_at_creation` asserts on Metal; `map_async` waits for all submitted work and
+   ignores the mode; no write mapping; `unmap` does nothing. (RFC 6.1)
+2. **Errors and device loss.** An error no scope catches is a `panic!` ("gpu: …"), and Metal has no
+   `on_uncaptured_error`. Scopes are thread-local, so errors on a worker thread (the async pipeline calls) are
+   never caught by the program's scopes. `ErrorScope` is not exported by name. Only errors of creating objects
+   are reported, not of recording. No device-lost signal. (RFC 6.2)
+3. **`RenderPipeline::get_bind_group_layout`.** (RFC 6.3)
+4. **Occlusion queries:** the query type on Metal, and `begin/end_occlusion_query` plus the pass's query set.
+   (RFC 6.7, 8)
+5. **`set_blend_constant`.** (RFC 6.7, 8)
+6. **Stencil on Metal:** pipelines with stencil state, stencil load/store in `DepthTarget`,
+   `set_stencil_reference`. (RFC 6.7, 8)
+7. **`destroy()` on buffers and textures.** (RFC 6.7)
+8. **Not in the RFC's list:**
+   - **MSAA resolve targets.** `ColorTarget` has no `resolve_target`, so a multisampled pass cannot resolve.
+   - **Owned passes.** `RenderPass<'encoder>` and `ComputePass<'encoder>` borrow the encoder and have no
+     `forget_lifetime` (wgpu ≥ 23). A binding that hands passes to a garbage-collected language must hold them
+     apart from the encoder; this one records and replays.
+   - **Read-only depth/stencil attachments** in `DepthTarget`.
+   - **`assert!` for misuse.** Out-of-range slices, reading a buffer without `MAP_READ`, a bind-group index
+     past the layout, occlusion query sets: each panics. A WebGPU program needs these as errors.
+
+## What the binding does meanwhile
+
+- **Panics.** Every call that reaches bgpu runs inside `guarded`: a panic is caught at the FFI boundary (its
+  message is printed), and a creating call returns `0`, the invalid handle. Without it, a panic unwinding out of
+  an `extern "C"` function aborts the process.
+- **Missing calls** (blend constant, stencil reference, occlusion queries, render-pipeline layouts, the missing
+  render-pass fields) print one line naming the call, once per process, and do nothing.
+- **Passes** record their commands and replay them at `end`, in order, since WebGPU locks the encoder while a
+  pass is open.
