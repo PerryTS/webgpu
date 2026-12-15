@@ -7,7 +7,7 @@ The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engin
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
 
-**Verified** on Metal through bgpu main `69fa8d33` with perry `2627420ce1` (macOS, Apple silicon). Each
+**Verified** on Metal through bgpu main `c9dee3fa` with perry `2627420ce1` (macOS, Apple silicon). Each
 headless example prints PASS:
 - `examples/compute-readback`: a compute pass, a copy, a `MAP_READ` readback, a buffer mapped at
   creation;
@@ -22,7 +22,9 @@ headless example prints PASS:
   back as 0, non-zero, 0, non-zero;
 - `examples/blend-constant`: blending by a constant set in one pass, and by 0 in the next;
 - `examples/read-only-depth`: a pass tests against a read-only depth target and reads the same texture in its
-  shader, and the depth is kept; the same pass with the depth writable is a validation error.
+  shader, and the depth is kept; the same pass with the depth writable is a validation error;
+- `examples/destroy`: a destroyed buffer or texture used afterwards is a validation error, and a command buffer
+  recorded before the destroy and submitted after it is refused, so nothing of it runs.
 
 They are built with `PERRY_FACTS_FAMILY_LINK=0` for now (PerryTS/perry#16897). `examples/triangle-macos` drew
 on bgpu `c8cb3654` with perry 0.5.1663; with perry `2627420ce1` it stops at `perry/ui.onFrame`, which that perry
@@ -31,7 +33,7 @@ reports as not implemented.
 Not built yet for any other target. bgpu picks Vulkan on Linux and Android and Direct3D 12 on Windows, and the
 binding's Windows surface code (the reparent rebind) has not been tried with them.
 
-**Status of the gaps below** (bgpu main `69fa8d33`): 9 (owned passes) closed (#476, #478, #481); 10 (read-only
+**Status of the gaps below** (bgpu main `c9dee3fa`): 7 (`destroy()` on buffers and textures) closed (#483; query sets next); 9 (owned passes) closed (#476, #478, #481); 10 (read-only
 depth/stencil) closed (#471, #472, #474); 5 (blend constant) closed (#469, #470); 4 (occlusion queries) closed (#467); 6 (stencil) closed (#465); 3 (render pipeline layouts) closed (#464); 8 (MSAA resolve) closed (#462); 1 closed apart from `map_async` waiting for all submitted
 work (engine #457); 2 closed (#458, #459: per-device scopes and handler, device loss, `ErrorScope` exported,
 scopes carried to workers); 11 mostly closed (#461; still panicking: drawing with a failed pipeline, missing
