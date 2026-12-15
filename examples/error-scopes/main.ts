@@ -1,7 +1,8 @@
 // Headless error handling: each case says what WebGPU expects and what
 // came back. Exercises error scopes on the JS thread, scopes carried to
 // an async pipeline's worker, misuse reported as a validation error, and
-// an error no scope catches (reported on the console; the program goes on).
+// an error no scope catches (reported on the console; the program goes on),
+// and async pipeline creation rejecting on a bad shader.
 //
 // Build with PERRY_FACTS_FAMILY_LINK=0 for now: this program never makes a
 // typed array itself (only getMappedRange does, natively), so perry's
@@ -45,8 +46,8 @@ const bad = deviceCreateShaderModule(device, BAD);
 deviceCreateComputePipeline(device, { layout: "auto", compute: { module: bad } });
 check("bad shader", await devicePopErrorScope(device), true);
 
-// 3. The same through createComputePipelineAsync: the scope pushed here
-//    catches the error made on the worker.
+// 3. The same through createComputePipelineAsync: as the spec says, the
+//    promise rejects (a GPUPipelineError) and the scope stays empty.
 devicePushErrorScope(device, "validation");
 let rejected = "";
 try {
@@ -54,8 +55,22 @@ try {
 } catch (e) {
   rejected = String(e);
 }
-check("bad shader, async", await devicePopErrorScope(device), true);
-console.log(`     (the promise ${rejected ? "rejected" : "resolved"})`);
+check("bad shader, async: scope", await devicePopErrorScope(device), false);
+if (rejected === "") failed++;
+console.log(`${rejected ? "ok  " : "FAIL"} bad shader, async: promise ${rejected ? "rejected" : "resolved"}`);
+
+// 3b. A good async pipeline resolves.
+let good = 0;
+try {
+  good = (await deviceCreateComputePipelineAsync(device, {
+    layout: "auto",
+    compute: { module: deviceCreateShaderModule(device, GOOD) },
+  })) as number;
+} catch (e) {
+  console.log(`     ${e}`);
+}
+if (good === 0) failed++;
+console.log(`${good ? "ok  " : "FAIL"} good shader, async: ${good ? "resolved" : "rejected"}`);
 
 // 4. Misuse: reading a buffer that is not mapped is a validation error.
 const unmapped = deviceCreateBuffer(device, {

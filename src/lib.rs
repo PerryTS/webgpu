@@ -194,6 +194,28 @@ fn guarded<R>(fallback: R, f: impl FnOnce() -> R) -> R {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
 }
 
+/// Creates a pipeline for `create*PipelineAsync`, on the worker. As the
+/// spec says, a validation or internal error rejects the promise (a
+/// `GPUPipelineError`) and does not reach the program's error scopes: the
+/// work runs inside scopes of its own, and the first error is the reason.
+fn create_or_reason(
+    device: &Device,
+    create: impl FnOnce() -> Handle,
+) -> Result<Handle, String> {
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let handle = guarded(0, create);
+    // Innermost first: popping an outer scope drops the ones inside it.
+    let internal = pollster::block_on(internal.pop());
+    let validation = pollster::block_on(validation.pop());
+    match (validation, internal) {
+        (Some(e), _) => Err(format!("GPUPipelineError (validation): {e}")),
+        (None, Some(e)) => Err(format!("GPUPipelineError (internal): {e}")),
+        (None, None) if handle == 0 => Err("GPUPipelineError: pipeline creation failed".into()),
+        (None, None) => Ok(handle),
+    }
+}
+
 /// Says once per process that a WebGPU call has no bgpu counterpart yet,
 /// and does nothing. The calls are the gaps listed in RFC 0004 sections 6
 /// and 8 (docs/rfc/0004-bgpu.md in Bloom-Engine/engine).
@@ -2358,16 +2380,19 @@ pub unsafe extern "C" fn js_webgpu_device_create_render_pipeline_async(
             return;
         };
 
-        // Errors go to the carried scopes, or to the device's handler.
+        // A pipeline error rejects (`create_or_reason`); an error of
+        // another kind goes to the carried scopes, or the device's handler.
         let outcome = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
-            guarded(0, || unsafe {
+            create_or_reason(&d.0, || unsafe {
                 let pipeline = build_render_pipeline(&d.0, &desc, layout_ptr, vmod_ptr, fmod_ptr);
                 register_handle(WGPURenderPipeline(pipeline))
             })
         });
         match outcome {
-            Some(0) => promise.reject_string("webgpu createRenderPipelineAsync: pipeline creation failed"),
-            Some(h) => promise.resolve(JsValue::from_number(h as f64)),
+            Some(Err(reason)) => {
+                promise.reject_string(&format!("webgpu createRenderPipelineAsync: {reason}"))
+            }
+            Some(Ok(h)) => promise.resolve(JsValue::from_number(h as f64)),
             None => {
                 promise.reject_string("webgpu createRenderPipelineAsync: invalid device handle")
             }
@@ -2446,7 +2471,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline_async(
         let entry_point = desc.compute.entry_point.as_deref();
 
         // As `createRenderPipelineAsync`.
-        let outcome = with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
+        let outcome = with_handle::<WGPUDevice, _, _>(device_handle, |d| create_or_reason(&d.0, || {
             let pipeline = d.0.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: desc.label.as_deref(),
                 layout: layout_ptr.map(|p| unsafe { &*p }),
@@ -2458,8 +2483,10 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline_async(
             register_handle(WGPUComputePipeline(pipeline))
         }));
         match outcome {
-            Some(0) => promise.reject_string("webgpu createComputePipelineAsync: pipeline creation failed"),
-            Some(h) => promise.resolve(JsValue::from_number(h as f64)),
+            Some(Err(reason)) => {
+                promise.reject_string(&format!("webgpu createComputePipelineAsync: {reason}"))
+            }
+            Some(Ok(h)) => promise.resolve(JsValue::from_number(h as f64)),
             None => {
                 promise.reject_string(
                     "webgpu createComputePipelineAsync: invalid device handle",
