@@ -26,7 +26,7 @@ perry-ffi = { git = "https://github.com/PerryTS/perry", branch = "main" }
 # wgpu 29. Imported under the name `wgpu` so the port reads as a diff of
 # API differences, not of renames. Git dependency on the engine's main
 # until bgpu 0.1.0-alpha.1 is on crates.io (docs/rfc/0004-bgpu.md).
-wgpu = { package = "bgpu", version = "0.1.0-alpha.2" }
+wgpu = { package = "bgpu", git = "https://github.com/Bloom-Engine/engine", branch = "main" }
 
 # Async WebGPU methods run inside perry-ffi's `spawn_blocking`; bgpu's
 # futures (`request_adapter`, `request_device`, an error scope's `pop`) are

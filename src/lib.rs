@@ -112,7 +112,35 @@ pub struct WGPUAdapter(pub Adapter);
 /// between the two. bgpu's scopes are per device and per thread: push
 /// and pop run on the JS thread, and the async pipeline calls carry them
 /// to their worker (`carry_error_scopes`).
-pub struct WGPUDevice(pub Device, pub Mutex<Vec<wgpu::ErrorScope>>);
+pub struct WGPUDevice(pub Device, pub Mutex<Vec<wgpu::ErrorScope>>, pub std::sync::Arc<Lost>);
+
+/// `device.lost`: why the device was lost, once it is, and the promises
+/// waiting to hear it.
+#[derive(Default)]
+pub struct Lost {
+    info: Mutex<Option<String>>,
+    waiting: Mutex<Vec<JsPromise>>,
+}
+
+impl Lost {
+    /// The device is lost: settle every waiting promise, and keep the
+    /// answer for later ones.
+    fn tell(&self, reason: wgpu::DeviceLostReason, message: String) {
+        let reason = match reason {
+            wgpu::DeviceLostReason::Destroyed => "destroyed",
+            _ => "unknown",
+        };
+        let json = format!(
+            "{{\"reason\":\"{reason}\",\"message\":{}}}",
+            serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".into())
+        );
+        *self.info.lock() = Some(json.clone());
+        for promise in self.waiting.lock().drain(..) {
+            let json = json.clone();
+            promise.resolve_with(move || alloc_str_value(&json));
+        }
+    }
+}
 /// The queue carries its parent device's handle so
 /// `queueOnSubmittedWorkDone` can poll the right device — the spec
 /// semantics ("resolve when all submitted work has finished") need a
@@ -493,7 +521,10 @@ pub unsafe extern "C" fn js_webgpu_adapter_request_device(
                 // in one pass): each is a validation error, and a command
                 // buffer with one is refused at submit (engine #482).
                 device.set_validation(wgpu::Validation::Full);
-                let dev_h = register_handle(WGPUDevice(device, Mutex::new(Vec::new())));
+                let lost = std::sync::Arc::new(Lost::default());
+                let told = lost.clone();
+                device.set_device_lost_callback(move |reason, message| told.tell(reason, message));
+                let dev_h = register_handle(WGPUDevice(device, Mutex::new(Vec::new()), lost));
                 let q_h = register_handle(WGPUQueue {
                     queue,
                     device_handle: dev_h,
@@ -538,8 +569,32 @@ pub extern "C" fn js_webgpu_adapter_drop(adapter_handle: Handle) {
 /// `GPUDevice.destroy()` from the spec. Idempotent.
 #[no_mangle]
 pub extern "C" fn js_webgpu_device_destroy(device_handle: Handle) {
-    let _ = take_handle::<WGPUDevice>(device_handle);
-    drop_handle(device_handle);
+    // bgpu waits for submitted work, loses the device ("destroyed"), and
+    // from then on refuses work without errors, as WebGPU says. The handle
+    // stays, as the JS object does: later calls on it do nothing.
+    let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded((), || d.0.destroy()));
+}
+
+/// `device.lost -> Promise<string>` — settles once the device is lost,
+/// with a JSON `{reason, message}` (`reason` is `"destroyed"` after
+/// `deviceDestroy`, else `"unknown"`). Every call gives a promise that
+/// settles then.
+#[no_mangle]
+pub extern "C" fn js_webgpu_device_lost(device_handle: Handle) -> *mut Promise {
+    let promise = JsPromise::new();
+    let raw = promise.as_raw();
+    let lost = with_handle::<WGPUDevice, _, _>(device_handle, |d| d.2.clone());
+    match lost {
+        Some(lost) => {
+            let known = lost.info.lock().clone();
+            match known {
+                Some(json) => promise.resolve_with(move || alloc_str_value(&json)),
+                None => lost.waiting.lock().push(promise),
+            }
+        }
+        None => promise.reject_string("webgpu device.lost: invalid device handle"),
+    }
+    raw
 }
 
 // ════════════════════════════════════════════════════════════════════

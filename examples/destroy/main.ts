@@ -21,6 +21,8 @@ import {
   bufferUnmap,
   bufferDestroy,
   textureDestroy,
+  deviceDestroy,
+  deviceLost,
   textureCreateView,
   deviceCreateQuerySet,
   querySetDestroy,
@@ -188,6 +190,32 @@ function copy(src: any, dst: any): number {
   bufferDestroy(b);
   bufferDestroy(b);
   check("destroy twice", await devicePopErrorScope(device), false);
+}
+
+// 9. device.destroy(): lost with reason "destroyed", and later work on the
+//    device does nothing, without errors.
+{
+  const other = await adapterRequestDevice(adapter);
+  const lost = deviceLost(other.device);
+  const b = deviceCreateBuffer(other.device, { size: SIZE, usage: GPUBufferUsage.COPY_DST });
+  queueWriteBuffer(other.queue, b, 0, data);
+  deviceDestroy(other.device);
+  const info = await lost;
+  const destroyed = info.indexOf('"reason":"destroyed"') >= 0;
+  if (!destroyed) failed++;
+  console.log(`${destroyed ? "ok  " : "FAIL"} device lost after destroy: ${info}`);
+
+  const again = await deviceLost(other.device);
+  if (again !== info) failed++;
+  console.log(`${again === info ? "ok  " : "FAIL"} device lost asked again: ${again}`);
+
+  devicePushErrorScope(other.device, "validation");
+  const late = deviceCreateBuffer(other.device, { size: SIZE, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+  queueWriteBuffer(other.queue, late, 0, data);
+  const enc = deviceCreateCommandEncoder(other.device);
+  commandEncoderCopyBufferToBuffer(enc, late, 0, late, 0, 0);
+  queueSubmit(other.queue, JSON.stringify([commandEncoderFinish(enc)]));
+  check("work on a destroyed device", await devicePopErrorScope(other.device), false);
 }
 
 console.log(failed === 0 ? "PASS" : `FAIL (${failed})`);
