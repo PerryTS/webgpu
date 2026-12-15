@@ -2,7 +2,8 @@
 
 The binding's GPU layer is [bgpu](https://github.com/Bloom-Engine/engine/tree/main/native/bgpu), the Bloom
 engine's own GPU layer, instead of wgpu. bgpu's API follows wgpu 29's names, so `Cargo.toml` imports it under the
-name `wgpu` (`wgpu = { package = "bgpu", version = "0.1.0-alpha.2" }`, from crates.io), and the port reads as a diff of API differences, not renames.
+name `wgpu` (`wgpu = { package = "bgpu", … }`: engine main for now, for #509 and #510, until the next published
+version), and the port reads as a diff of API differences, not renames.
 The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engine), sections 6 to 8. Its two
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
@@ -42,8 +43,17 @@ perry builds and links every library `panic=abort`, so the binding's `catch_unwi
 perry: a panic in bgpu ends the program. Under `Validation::Full` bgpu reports misuse as validation errors
 instead; any panic left is a bgpu bug to report.
 
-Not built yet for any other target. bgpu picks Vulkan on Linux and Android and Direct3D 12 on Windows, and the
-binding's Windows surface code (the reparent rebind) has not been tried with them.
+**Other backends.** bgpu picks Vulkan on Linux and Android and Direct3D 12 on Windows; the `vulkan` feature picks
+Vulkan on any target (in the app's `perry.toml`: `[native-library."@perryts/webgpu"] features = ["vulkan"]`).
+
+- **Vulkan on macOS (MoltenVK):** all nine headless examples print PASS. This found a binding bug Metal hid: a
+  pipeline without `multisample` had sample mask 0, which Vulkan honours by drawing nothing.
+- **Windows (Direct3D 12):** all nine examples compile and link from macOS (PE32+ x86-64; imports `d3d12.dll`,
+  `dxgi.dll`, system DLLs and `VCRUNTIME140.dll`). Not run: no Windows machine.
+- **Linux (Vulkan):** compiles; linking waits on a perry fix (`--target linux-aarch64` picked the package's macOS
+  link settings). To run in a VM on lavapipe.
+- **Android (Vulkan):** compiles to a shared library; how perry launches it without its UI host is open.
+- The windowed examples and the Windows surface code (the reparent rebind) have not been tried on these backends.
 
 **Status of the gaps below** (bgpu `0.1.0-alpha.2`): 7 (`destroy()`) closed (#483, #484); 9 (owned passes) closed (#476, #478, #481); 10 (read-only
 depth/stencil) closed (#471, #472, #474); 5 (blend constant) closed (#469, #470); 4 (occlusion queries) closed (#467); 6 (stencil) closed (#465); 3 (render pipeline layouts) closed (#464); 8 (MSAA resolve) closed (#462); 1 closed apart from `map_async` waiting for all submitted
