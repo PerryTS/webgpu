@@ -162,6 +162,8 @@ pub struct RenderPassRecording {
     color: Vec<Option<ColorRecording>>,
     /// View, depth load and store, and the stencil's if the pass says them.
     depth: Option<DepthRecording>,
+    /// WebGPU's `occlusionQuerySet`.
+    occlusion: Option<wgpu::QuerySet>,
     commands: Vec<RenderCommand>,
 }
 
@@ -189,6 +191,8 @@ enum RenderCommand {
     SetViewport([f32; 6]),
     SetScissorRect(u32, u32, u32, u32),
     SetStencilReference(u32),
+    BeginOcclusionQuery(u32),
+    EndOcclusionQuery,
 }
 
 /// A part of a buffer: `size == 0` means to its end, as the binding's
@@ -2687,11 +2691,8 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
         return 0;
     }
 
-    // bgpu's render targets (`RenderTargets`) have no read-only depth and
-    // no occlusion query set (RFC 0004 sections 6 and 8). Say so rather
-    // than draw something else silently.
-    if occlusion_qs_ptr.is_some() {
-        not_in_bgpu("beginRenderPass: occlusionQuerySet");
+    if desc.occlusion_query_set.is_some() && occlusion_qs_ptr.is_none() {
+        return 0;
     }
 
     let color = desc
@@ -2742,6 +2743,7 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
         label: desc.label.clone(),
         color,
         depth,
+        occlusion: occlusion_qs_ptr.map(|q| unsafe { (*q).clone() }),
         commands: Vec::new(),
     }))))
 }
@@ -2995,8 +2997,9 @@ pub extern "C" fn js_webgpu_render_pass_begin_occlusion_query(
     query_index: u32,
 ) {
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
-        let _ = (rp, query_index);
-        not_in_bgpu("beginOcclusionQuery");
+        let mut slot = rp.0.lock();
+        let Some(pass) = slot.as_mut() else { return };
+        pass.commands.push(RenderCommand::BeginOcclusionQuery(query_index));
     });
 }
 
@@ -3004,8 +3007,9 @@ pub extern "C" fn js_webgpu_render_pass_begin_occlusion_query(
 #[no_mangle]
 pub extern "C" fn js_webgpu_render_pass_end_occlusion_query(pass_handle: Handle) {
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
-        let _ = rp;
-        not_in_bgpu("endOcclusionQuery");
+        let mut slot = rp.0.lock();
+        let Some(pass) = slot.as_mut() else { return };
+        pass.commands.push(RenderCommand::EndOcclusionQuery);
     });
 }
 
@@ -3043,12 +3047,16 @@ pub extern "C" fn js_webgpu_render_pass_end(pass_handle: Handle) {
                         None => target,
                     }
                 });
-            let mut pass = encoder.begin_render(&wgpu::RenderTargets {
+            let targets = wgpu::RenderTargets {
                 label: rec.label.as_deref(),
                 color: &color,
                 depth,
                 timestamps: None,
-            });
+            };
+            let mut pass = match &rec.occlusion {
+                Some(queries) => encoder.begin_render_occluded(&targets, queries),
+                None => encoder.begin_render(&targets),
+            };
             for command in &rec.commands {
                 match command {
                     RenderCommand::SetPipeline(p) => pass.set_pipeline(p),
@@ -3074,6 +3082,8 @@ pub extern "C" fn js_webgpu_render_pass_end(pass_handle: Handle) {
                     RenderCommand::SetStencilReference(reference) => {
                         pass.set_stencil_reference(*reference)
                     }
+                    RenderCommand::BeginOcclusionQuery(index) => pass.begin_occlusion_query(*index),
+                    RenderCommand::EndOcclusionQuery => pass.end_occlusion_query(),
                 }
             }
         });
