@@ -1,0 +1,5 @@
+# perry-ffi (a git dependency on PerryTS/perry main) uses `#![feature(linkage)]`,
+# so it builds only on nightly. Match the nightly perry itself pins in its own
+# rust-toolchain.toml; keep the two in sync.
+[toolchain]
+channel = "nightly-2026-11-15"

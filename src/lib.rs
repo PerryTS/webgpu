@@ -221,8 +221,11 @@ pub extern "C" fn js_webgpu_adapter_request_device(adapter_handle: Handle) -> *m
                     queue,
                     device_handle: dev_h,
                 });
-                // Pack as {device, queue}.
-                unsafe {
+                // Pack as {device, queue}. The object is built on the main
+                // thread: a JS object allocated here, on the worker, lands
+                // in the worker's arena and reads back as `undefined`
+                // fields (perry-ffi `JsPromise::resolve_with`).
+                promise.resolve_with(move || unsafe {
                     let keys = ["device", "queue"];
                     let (packed, shape) = perry_ffi::build_object_shape(&keys);
                     let obj = perry_ffi::js_object_alloc_with_shape(
@@ -233,8 +236,8 @@ pub extern "C" fn js_webgpu_adapter_request_device(adapter_handle: Handle) -> *m
                     );
                     perry_ffi::js_object_set_field(obj, 0, JsValue::from_number(dev_h as f64));
                     perry_ffi::js_object_set_field(obj, 1, JsValue::from_number(q_h as f64));
-                    promise.resolve(JsValue::from_object_ptr(obj));
-                }
+                    JsValue::from_object_ptr(obj)
+                });
             }
             Some(Err(e)) => promise.reject_string(&format!("webgpu requestDevice: {}", e)),
             None => promise.reject_string("webgpu requestDevice: invalid adapter handle"),
@@ -1247,13 +1250,16 @@ pub unsafe extern "C" fn js_webgpu_queue_write_buffer(
     buffer_offset: f64,
     data_ptr: *const BufferHeader,
 ) {
-    let Some(bytes) = perry_ffi::read_buffer_bytes(data_ptr) else {
-        return;
-    };
-    let _ = with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
-        let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
-            q.queue
-                .write_buffer(&b.0, buffer_offset.max(0.0) as u64, bytes);
+    // perry-ffi lends the bytes for a scope in which no GC runs.
+    perry_ffi::bytes::no_gc(|scope| {
+        let Some(bytes) = perry_ffi::read_buffer_bytes(data_ptr, scope) else {
+            return;
+        };
+        let _ = with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
+            let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
+                q.queue
+                    .write_buffer(&b.0, buffer_offset.max(0.0) as u64, bytes);
+            });
         });
     });
 }
@@ -1392,9 +1398,9 @@ pub extern "C" fn js_webgpu_device_pop_error_scope(device_handle: Handle) -> *mu
                     kind,
                     serde_json::to_string(&msg).unwrap_or_else(|_| "\"\"".into())
                 );
-                promise.resolve(alloc_str_value(&json));
+                promise.resolve_with(move || alloc_str_value(&json));
             }
-            Some(None) => promise.resolve(alloc_str_value("")),
+            Some(None) => promise.resolve_with(|| alloc_str_value("")),
             None => promise.reject_string("webgpu popErrorScope: invalid device handle"),
         }
     });
@@ -2989,44 +2995,47 @@ pub unsafe extern "C" fn js_webgpu_queue_write_texture(
         Ok(c) => c,
         Err(_) => return,
     };
-    let Some(bytes) = perry_ffi::read_buffer_bytes(data_ptr) else {
-        return;
-    };
+    // perry-ffi lends the bytes for a scope in which no GC runs.
+    perry_ffi::bytes::no_gc(|scope| {
+        let Some(bytes) = perry_ffi::read_buffer_bytes(data_ptr, scope) else {
+            return;
+        };
 
-    let _ = with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
-        let _ = with_handle::<WGPUTexture, _, _>(call.destination.texture, |t| {
-            let origin = call.destination.origin.unwrap_or_default();
-            q.queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &t.0,
-                    mip_level: call.destination.mip_level,
-                    origin: wgpu::Origin3d {
-                        x: origin.x,
-                        y: origin.y,
-                        z: origin.z,
+        let _ = with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
+            let _ = with_handle::<WGPUTexture, _, _>(call.destination.texture, |t| {
+                let origin = call.destination.origin.unwrap_or_default();
+                q.queue.write_texture(
+                    wgpu::ImageCopyTexture {
+                        texture: &t.0,
+                        mip_level: call.destination.mip_level,
+                        origin: wgpu::Origin3d {
+                            x: origin.x,
+                            y: origin.y,
+                            z: origin.z,
+                        },
+                        aspect: parse_texture_aspect(call.destination.aspect.as_deref()),
                     },
-                    aspect: parse_texture_aspect(call.destination.aspect.as_deref()),
-                },
-                bytes,
-                wgpu::ImageDataLayout {
-                    offset: call.data_layout.offset,
-                    bytes_per_row: if call.data_layout.bytes_per_row == 0 {
-                        None
-                    } else {
-                        Some(call.data_layout.bytes_per_row)
+                    bytes,
+                    wgpu::ImageDataLayout {
+                        offset: call.data_layout.offset,
+                        bytes_per_row: if call.data_layout.bytes_per_row == 0 {
+                            None
+                        } else {
+                            Some(call.data_layout.bytes_per_row)
+                        },
+                        rows_per_image: if call.data_layout.rows_per_image == 0 {
+                            None
+                        } else {
+                            Some(call.data_layout.rows_per_image)
+                        },
                     },
-                    rows_per_image: if call.data_layout.rows_per_image == 0 {
-                        None
-                    } else {
-                        Some(call.data_layout.rows_per_image)
+                    wgpu::Extent3d {
+                        width: call.size.width,
+                        height: call.size.height,
+                        depth_or_array_layers: call.size.depth_or_array_layers,
                     },
-                },
-                wgpu::Extent3d {
-                    width: call.size.width,
-                    height: call.size.height,
-                    depth_or_array_layers: call.size.depth_or_array_layers,
-                },
-            );
+                );
+            });
         });
     });
 }
