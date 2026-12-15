@@ -158,10 +158,18 @@ enum ComputeCommand {
 pub struct RenderPassRecording {
     encoder_handle: Handle,
     label: Option<String>,
-    color: Vec<Option<(wgpu::TextureView, wgpu::LoadOp<wgpu::Color>, wgpu::StoreOp)>>,
+    /// View, load, store, and the resolve target if any.
+    color: Vec<Option<ColorRecording>>,
     depth: Option<(wgpu::TextureView, wgpu::LoadOp<f32>, wgpu::StoreOp)>,
     commands: Vec<RenderCommand>,
 }
+
+type ColorRecording = (
+    wgpu::TextureView,
+    wgpu::LoadOp<wgpu::Color>,
+    wgpu::StoreOp,
+    Option<wgpu::TextureView>,
+);
 
 enum RenderCommand {
     SetPipeline(wgpu::RenderPipeline),
@@ -2668,13 +2676,9 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
         return 0;
     }
 
-    // bgpu's render targets (`RenderTargets`) have no resolve target, no
-    // stencil load/store of their own, no read-only depth and no occlusion
-    // query set (RFC 0004 sections 6 and 8). Say so rather than draw
-    // something else silently.
-    if view_ptrs.iter().flatten().any(|(_, resolve)| resolve.is_some()) {
-        not_in_bgpu("beginRenderPass: colorAttachments[].resolveTarget");
-    }
+    // bgpu's render targets (`RenderTargets`) have no stencil load/store
+    // of their own, no read-only depth and no occlusion query set (RFC 0004
+    // sections 6 and 8). Say so rather than draw something else silently.
     if occlusion_qs_ptr.is_some() {
         not_in_bgpu("beginRenderPass: occlusionQuerySet");
     }
@@ -2689,10 +2693,11 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
         .iter()
         .zip(view_ptrs.iter())
         .map(|(att, ptrs)| match (att, ptrs) {
-            (Some(att), Some((view_ptr, _))) => Some((
+            (Some(att), Some((view_ptr, resolve_ptr))) => Some((
                 unsafe { (**view_ptr).clone() },
                 parse_load_op_color(att.load_op.as_deref(), att.clear_value.as_ref()),
                 parse_store_op(att.store_op.as_deref()),
+                resolve_ptr.map(|r| unsafe { (*r).clone() }),
             )),
             _ => None,
         })
@@ -3001,8 +3006,13 @@ pub extern "C" fn js_webgpu_render_pass_end(pass_handle: Handle) {
                 .color
                 .iter()
                 .map(|c| {
-                    c.as_ref()
-                        .map(|(view, load, store)| wgpu::ColorTarget::new(view, *load, *store))
+                    c.as_ref().map(|(view, load, store, resolve)| {
+                        let target = wgpu::ColorTarget::new(view, *load, *store);
+                        match resolve {
+                            Some(r) => target.with_resolve_target(r),
+                            None => target,
+                        }
+                    })
                 })
                 .collect();
             let depth = rec

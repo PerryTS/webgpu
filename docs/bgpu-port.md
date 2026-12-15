@@ -7,21 +7,23 @@ The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engin
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
 
-**Verified** on Metal through bgpu main `c16f4cbd` (macOS, Apple silicon):
+**Verified** on Metal through bgpu main `e6db6514` (macOS, Apple silicon):
 
 - `examples/triangle-macos` draws the triangle;
 - `examples/compute-readback` prints PASS: a compute pass, a copy, a `MAP_READ` readback, a buffer mapped at
   creation;
 - `examples/error-scopes` prints PASS: scopes on the JS thread and carried to an async pipeline's worker, misuse
   as a validation error, an uncaptured error reported while the program goes on.
+- `examples/msaa-resolve` prints PASS: a 4-sample triangle resolved through `resolveTarget` and read back, with
+  blended pixels along its edges.
 
 Not built yet for any other target. bgpu picks Vulkan on Linux and Android and Direct3D 12 on Windows, and the
 binding's Windows surface code (the reparent rebind) has not been tried with them.
 
-**Status of the gaps below** (bgpu main `c16f4cbd`): 1 closed apart from `map_async` waiting for all submitted
+**Status of the gaps below** (bgpu main `e6db6514`): 8 (MSAA resolve) closed (#462); 1 closed apart from `map_async` waiting for all submitted
 work (engine #457); 2 closed (#458, #459: per-device scopes and handler, device loss, `ErrorScope` exported,
 scopes carried to workers); 11 mostly closed (#461; still panicking: drawing with a failed pipeline, missing
-features, surface configuration). The rest are open, next MSAA resolve. The table below is as first written,
+features, surface configuration). The rest are open. The table below is as first written,
 against bgpu main `212f248c`.
 
 ## Every wgpu call, against bgpu
@@ -47,7 +49,7 @@ The 69 exported `js_webgpu_*` functions, grouped. "Same" means the call exists i
 | `render_pipeline_get_bind_group_layout` | `RenderPipeline::get_bind_group_layout` | **Missing** (gap 3). Returns `0` and says so. |
 | `device_create_command_encoder`, `command_encoder_finish` | `Device::create_command_encoder`, `CommandEncoder::finish` | Same. |
 | `command_encoder_begin_compute_pass`, `compute_pass_set_pipeline`, `…_set_bind_group`, `…_set_bind_group_dyn`, `…_dispatch_workgroups`, `…_end` | `CommandEncoder::begin_compute_pass` + `ComputePass::forget_lifetime`, the pass's calls | The calls are the same. **No `forget_lifetime`** (gap 8): the binding records the pass and replays it into a bgpu pass at `end`. |
-| `command_encoder_begin_render_pass`, `render_pass_end` | `CommandEncoder::begin_render_pass(&RenderPassDescriptor)` + `forget_lifetime` | **bgpu's own shape:** `begin_render(&RenderTargets)` with `ColorTarget` / `DepthTarget`. Recorded and replayed as for compute. **Missing from `RenderTargets`:** `resolve_target` (MSAA resolve), stencil load/store, read-only depth/stencil, `occlusion_query_set` (gaps 4, 5, 6). |
+| `command_encoder_begin_render_pass`, `render_pass_end` | `CommandEncoder::begin_render_pass(&RenderPassDescriptor)` + `forget_lifetime` | **bgpu's own shape:** `begin_render(&RenderTargets)` with `ColorTarget` / `DepthTarget`. Recorded and replayed as for compute. `resolveTarget` maps to `ColorTarget::with_resolve_target` (engine #462). **Missing from `RenderTargets`:** stencil load/store, read-only depth/stencil, `occlusion_query_set` (gaps 4, 5, 6). |
 | `render_pass_set_pipeline`, `…_set_bind_group`, `…_set_bind_group_dyn`, `…_set_vertex_buffer`, `…_set_index_buffer`, `…_draw`, `…_draw_indexed`, `…_set_viewport`, `…_set_scissor_rect` | `RenderPass::*` | Same. |
 | `render_pass_set_blend_constant` | `RenderPass::set_blend_constant` | **Missing** (gap 5). Ignored; says so once. |
 | `render_pass_set_stencil_reference` | `RenderPass::set_stencil_reference` | **Missing** (gap 6). Ignored; says so once. |
@@ -79,6 +81,7 @@ Numbered as RFC 0004 section 6 orders them. None of these is patched in the engi
 7. **`destroy()` on buffers and textures.** (RFC 6.7)
 8. **Not in the RFC's list:**
    - **MSAA resolve targets.** `ColorTarget` has no `resolve_target`, so a multisampled pass cannot resolve.
+     *Closed by engine #462.*
    - **Owned passes.** `RenderPass<'encoder>` and `ComputePass<'encoder>` borrow the encoder and have no
      `forget_lifetime` (wgpu ≥ 23). A binding that hands passes to a garbage-collected language must hold them
      apart from the encoder; this one records and replays.
@@ -89,9 +92,8 @@ Numbered as RFC 0004 section 6 orders them. None of these is patched in the engi
 ## What the binding does meanwhile
 
 - **Uncaptured errors** go to a handler on each device that reports them on the console, as a browser does.
-- **Async pipelines** carry the caller's error scopes to their worker. As in bgpu, the promise must settle
-  before the scope is popped. Unlike the spec, an invalid pipeline still resolves rather than rejecting with
-  a `GPUPipelineError`.
+- **Async pipelines** create the pipeline inside scopes of their own: a validation or internal error rejects the
+  promise (a `GPUPipelineError`, as the spec says) and does not reach the program's scopes.
 - **Panics.** Every call that reaches bgpu runs inside `guarded`: a panic is caught at the FFI boundary (its
   message is printed), and a creating call returns `0`, the invalid handle. Without it, a panic unwinding out of
   an `extern "C"` function aborts the process.
