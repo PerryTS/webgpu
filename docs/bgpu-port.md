@@ -7,7 +7,7 @@ The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engin
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
 
-**Verified** on Metal through bgpu `0.1.0-alpha.2` with perry `430926693d` (macOS, Apple silicon). Every
+**Verified** on Metal through bgpu `0.1.0-alpha.3` with perry `2e1d018897` (macOS, Apple silicon). Every
 device runs with bgpu's full WebGPU validation (`Validation::Full`). Each headless example prints PASS:
 - `examples/compute-readback`: a compute pass, a copy, a `MAP_READ` readback, a buffer mapped at
   creation;
