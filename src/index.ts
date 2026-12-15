@@ -600,8 +600,33 @@ export declare function requestAdapter(compatibleSurface?: GPUSurface): Promise<
  * `requestDevice` resolves.
  */
 export declare function adapterRequestDevice(
-  adapter: GPUAdapter
+  adapter: GPUAdapter,
+  descriptor?: GPUDeviceDescriptor
 ): Promise<{ device: GPUDevice; queue: GPUQueue }>;
+
+/**
+ * The spec's `GPUDeviceDescriptor`, as far as the binding reads it. A
+ * required feature the adapter does not have, or a name that is no
+ * feature, rejects the request with a TypeError, as the spec says.
+ */
+export interface GPUDeviceDescriptor {
+  label?: string;
+  requiredFeatures?: GPUFeatureName[];
+}
+
+export type GPUFeatureName =
+  | "depth-clip-control"
+  | "depth32float-stencil8"
+  | "texture-compression-bc"
+  | "texture-compression-etc2"
+  | "texture-compression-astc"
+  | "timestamp-query"
+  | "indirect-first-instance"
+  | "shader-f16"
+  | "rg11b10ufloat-renderable"
+  | "bgra8unorm-storage"
+  | "float32-filterable"
+  | "dual-source-blending";
 
 /** Free the adapter handle. Idempotent. */
 export declare function adapterDrop(adapter: GPUAdapter): void;

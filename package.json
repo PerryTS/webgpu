@@ -41,7 +41,7 @@
       "abiVersion": "0.5",
       "functions": [
         { "name": "js_webgpu_request_adapter",                          "params": ["i64"],                                                       "returns": "promise" },
-        { "name": "js_webgpu_adapter_request_device",                   "params": ["i64"],                                                       "returns": "promise" },
+        { "name": "js_webgpu_adapter_request_device",                   "params": ["i64", "json"],                                               "returns": "promise" },
         { "name": "js_webgpu_adapter_drop",                             "params": ["i64"],                                                       "returns": "void" },
         { "name": "js_webgpu_device_destroy",                           "params": ["i64"],                                                       "returns": "void" },
         { "name": "js_webgpu_device_poll",                              "params": ["i64"],                                                       "returns": "void" },

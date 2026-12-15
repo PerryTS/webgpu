@@ -343,7 +343,9 @@ fn create_or_reason(
 
 
 pub struct WGPUCommandBuffer(pub Mutex<Option<CommandBuffer>>);
-pub struct WGPUTexture(pub wgpu::Texture);
+/// A texture and its device, to report errors in calls that name only
+/// the texture (`createView`).
+pub struct WGPUTexture(pub wgpu::Texture, pub Device);
 pub struct WGPUTextureView(pub wgpu::TextureView);
 pub struct WGPUSampler(pub wgpu::Sampler);
 /// A query set and whether `destroy()` was called. bgpu's destroy frees
@@ -413,22 +415,71 @@ pub extern "C" fn js_webgpu_request_adapter(surface_handle: Handle) -> *mut Prom
     raw
 }
 
-/// `adapter.requestDevice() -> Promise<GPUDevice>` — requests a device
-/// from the adapter using default limits + features. Resolves with an
+/// `adapter.requestDevice(descriptor?) -> Promise<GPUDevice>` — requests
+/// a device from the adapter with default limits and the descriptor's
+/// `requiredFeatures`. A feature the adapter lacks, or a name that is no
+/// feature, rejects with a TypeError, as the spec says. Resolves with an
 /// object `{ device, queue }` (numeric handles); the TS-side wrapper
 /// destructures it onto the `GPUDevice.queue` property in one step,
 /// which matches how browsers expose them (a `GPUDevice` always has
 /// the same `queue` for its lifetime).
 #[no_mangle]
-pub extern "C" fn js_webgpu_adapter_request_device(adapter_handle: Handle) -> *mut Promise {
+pub unsafe extern "C" fn js_webgpu_adapter_request_device(
+    adapter_handle: Handle,
+    descriptor_ptr: *const StringHeader,
+) -> *mut Promise {
     let promise = JsPromise::new();
     let raw = promise.as_raw();
+
+    #[derive(Deserialize, Default)]
+    struct DeviceDescriptor {
+        #[serde(rename = "requiredFeatures", default)]
+        required_features: Vec<String>,
+    }
+    let desc: DeviceDescriptor = match read_str(descriptor_ptr) {
+        Some(json) if !json.is_empty() && json != "undefined" && json != "null" => {
+            match serde_json::from_str(&json) {
+                Ok(d) => d,
+                Err(e) => {
+                    promise.reject_string(&format!("TypeError: requestDevice: {e}"));
+                    return raw;
+                }
+            }
+        }
+        _ => DeviceDescriptor::default(),
+    };
+    let mut required_features = wgpu::Features::empty();
+    for name in &desc.required_features {
+        let Some(feature) = parse_feature(name) else {
+            promise.reject_string(&format!("TypeError: requestDevice: \"{name}\" is not a feature"));
+            return raw;
+        };
+        required_features |= feature;
+    }
+    let missing = with_handle::<WGPUAdapter, _, _>(adapter_handle, |a| {
+        required_features - a.0.features()
+    });
+    if let Some(missing) = missing {
+        if !missing.is_empty() {
+            let names: Vec<&str> = desc
+                .required_features
+                .iter()
+                .filter(|n| parse_feature(n).is_some_and(|f| missing.contains(f)))
+                .map(String::as_str)
+                .collect();
+            promise.reject_string(&format!(
+                "TypeError: requestDevice: the adapter does not have {}",
+                names.join(", ")
+            ));
+            return raw;
+        }
+    }
 
     spawn_blocking(move || {
         let outcome = with_handle::<WGPUAdapter, _, _>(adapter_handle, |a| {
             pollster::block_on(a.0.request_device(&wgpu::DeviceDescriptor {
                 label: Some("perry-webgpu-device"),
-                required_features: wgpu::Features::empty(),
+                required_features,
                 required_limits: wgpu::Limits::downlevel_defaults(),
                 experimental_features: wgpu::ExperimentalFeatures::default(),
                 memory_hints: wgpu::MemoryHints::default(),
@@ -777,7 +828,7 @@ struct BglTexture {
 struct BglStorageTexture {
     #[serde(default)]
     access: Option<String>,
-    format: String,
+    format: Format,
     #[serde(rename = "viewDimension", default)]
     view_dimension: Option<String>,
 }
@@ -810,7 +861,10 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group_layout(
     };
     let desc: BglDescriptor = match serde_json::from_str(&json) {
         Ok(d) => d,
-        Err(_) => return 0,
+        Err(e) => {
+            report_on(device_handle, format!("createBindGroupLayout: {e}"));
+            return 0;
+        }
     };
 
     with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
@@ -853,7 +907,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group_layout(
                             "read-write" => wgpu::StorageTextureAccess::ReadWrite,
                             _ => wgpu::StorageTextureAccess::WriteOnly,
                         },
-                        format: parse_texture_format(&st.format),
+                        format: st.format.0,
                         view_dimension: parse_view_dimension(st.view_dimension.as_deref()),
                     }
                 } else {
@@ -896,13 +950,30 @@ fn parse_view_dimension(s: Option<&str>) -> wgpu::TextureViewDimension {
     }
 }
 
-/// Map a WebGPU spec format string to a `wgpu::TextureFormat`. Covers
-/// the formats most pipelines use; everything else returns
-/// `Rgba8Unorm` as a safe fallback. v0.2 will harden this with a
-/// Result-returning variant that surfaces the unknown name.
-fn parse_texture_format(s: &str) -> wgpu::TextureFormat {
+/// A `GPUFeatureName` as bgpu's feature. `None` for any other name.
+fn parse_feature(name: &str) -> Option<wgpu::Features> {
+    Some(match name {
+        "depth-clip-control" => wgpu::Features::DEPTH_CLIP_CONTROL,
+        "depth32float-stencil8" => wgpu::Features::DEPTH32FLOAT_STENCIL8,
+        "texture-compression-bc" => wgpu::Features::TEXTURE_COMPRESSION_BC,
+        "texture-compression-etc2" => wgpu::Features::TEXTURE_COMPRESSION_ETC2,
+        "texture-compression-astc" => wgpu::Features::TEXTURE_COMPRESSION_ASTC,
+        "timestamp-query" => wgpu::Features::TIMESTAMP_QUERY,
+        "indirect-first-instance" => wgpu::Features::INDIRECT_FIRST_INSTANCE,
+        "shader-f16" => wgpu::Features::SHADER_F16,
+        "rg11b10ufloat-renderable" => wgpu::Features::RG11B10UFLOAT_RENDERABLE,
+        "bgra8unorm-storage" => wgpu::Features::BGRA8UNORM_STORAGE,
+        "float32-filterable" => wgpu::Features::FLOAT32_FILTERABLE,
+        "dual-source-blending" => wgpu::Features::DUAL_SOURCE_BLENDING,
+        _ => return None,
+    })
+}
+
+/// A WebGPU format name as a `wgpu::TextureFormat`: every format the
+/// spec has. `None` for any other name.
+fn parse_texture_format(s: &str) -> Option<wgpu::TextureFormat> {
     use wgpu::TextureFormat::*;
-    match s {
+    Some(match s {
         "r8unorm" => R8Unorm,
         "r8snorm" => R8Snorm,
         "r8uint" => R8Uint,
@@ -927,7 +998,10 @@ fn parse_texture_format(s: &str) -> wgpu::TextureFormat {
         "rgba8sint" => Rgba8Sint,
         "bgra8unorm" => Bgra8Unorm,
         "bgra8unorm-srgb" => Bgra8UnormSrgb,
+        "rgb9e5ufloat" => Rgb9e5Ufloat,
+        "rgb10a2uint" => Rgb10a2Uint,
         "rgb10a2unorm" => Rgb10a2Unorm,
+        "rg11b10ufloat" => Rg11b10Ufloat,
         "rg32uint" => Rg32Uint,
         "rg32sint" => Rg32Sint,
         "rg32float" => Rg32Float,
@@ -937,12 +1011,87 @@ fn parse_texture_format(s: &str) -> wgpu::TextureFormat {
         "rgba32uint" => Rgba32Uint,
         "rgba32sint" => Rgba32Sint,
         "rgba32float" => Rgba32Float,
+        "stencil8" => Stencil8,
         "depth16unorm" => Depth16Unorm,
         "depth24plus" => Depth24Plus,
         "depth24plus-stencil8" => Depth24PlusStencil8,
         "depth32float" => Depth32Float,
-        _ => Rgba8Unorm,
+        "depth32float-stencil8" => Depth32FloatStencil8,
+        "bc1-rgba-unorm" => Bc1RgbaUnorm,
+        "bc1-rgba-unorm-srgb" => Bc1RgbaUnormSrgb,
+        "bc2-rgba-unorm" => Bc2RgbaUnorm,
+        "bc2-rgba-unorm-srgb" => Bc2RgbaUnormSrgb,
+        "bc3-rgba-unorm" => Bc3RgbaUnorm,
+        "bc3-rgba-unorm-srgb" => Bc3RgbaUnormSrgb,
+        "bc4-r-unorm" => Bc4RUnorm,
+        "bc4-r-snorm" => Bc4RSnorm,
+        "bc5-rg-unorm" => Bc5RgUnorm,
+        "bc5-rg-snorm" => Bc5RgSnorm,
+        "bc6h-rgb-ufloat" => Bc6hRgbUfloat,
+        "bc6h-rgb-float" => Bc6hRgbFloat,
+        "bc7-rgba-unorm" => Bc7RgbaUnorm,
+        "bc7-rgba-unorm-srgb" => Bc7RgbaUnormSrgb,
+        "etc2-rgb8unorm" => Etc2Rgb8Unorm,
+        "etc2-rgb8unorm-srgb" => Etc2Rgb8UnormSrgb,
+        "etc2-rgb8a1unorm" => Etc2Rgb8A1Unorm,
+        "etc2-rgb8a1unorm-srgb" => Etc2Rgb8A1UnormSrgb,
+        "etc2-rgba8unorm" => Etc2Rgba8Unorm,
+        "etc2-rgba8unorm-srgb" => Etc2Rgba8UnormSrgb,
+        "eac-r11unorm" => EacR11Unorm,
+        "eac-r11snorm" => EacR11Snorm,
+        "eac-rg11unorm" => EacRg11Unorm,
+        "eac-rg11snorm" => EacRg11Snorm,
+        _ => return parse_astc_format(s),
+    })
+}
+
+/// `astc-<w>x<h>-unorm` and `astc-<w>x<h>-unorm-srgb`.
+fn parse_astc_format(s: &str) -> Option<wgpu::TextureFormat> {
+    use wgpu::AstcBlock::*;
+    let rest = s.strip_prefix("astc-")?;
+    let (block, channel) = match rest.strip_suffix("-unorm-srgb") {
+        Some(block) => (block, wgpu::AstcChannel::UnormSrgb),
+        None => (rest.strip_suffix("-unorm")?, wgpu::AstcChannel::Unorm),
+    };
+    let block = match block {
+        "4x4" => B4x4,
+        "5x4" => B5x4,
+        "5x5" => B5x5,
+        "6x5" => B6x5,
+        "6x6" => B6x6,
+        "8x5" => B8x5,
+        "8x6" => B8x6,
+        "8x8" => B8x8,
+        "10x5" => B10x5,
+        "10x6" => B10x6,
+        "10x8" => B10x8,
+        "10x10" => B10x10,
+        "12x10" => B12x10,
+        "12x12" => B12x12,
+        _ => return None,
+    };
+    Some(wgpu::TextureFormat::Astc { block, channel })
+}
+
+/// A texture format in a descriptor. Read with the descriptor, so a name
+/// that is no WebGPU format makes the descriptor unreadable, and the call
+/// reports it as a validation error.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Format(wgpu::TextureFormat);
+
+impl<'de> Deserialize<'de> for Format {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(d)?;
+        parse_texture_format(&name)
+            .map(Format)
+            .ok_or_else(|| serde::de::Error::custom(format!("\"{name}\" is not a texture format")))
     }
+}
+
+/// A validation error on the device behind `device_handle`, for a call
+/// the binding refuses before bgpu sees it.
+fn report_on(device_handle: Handle, why: String) {
+    let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| d.0.report_validation_error(why));
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -1742,10 +1891,10 @@ struct TextureDescriptor {
     sample_count: u32,
     #[serde(default)]
     dimension: Option<String>,
-    format: String,
+    format: Format,
     usage: u32,
     #[serde(rename = "viewFormats", default)]
-    view_formats: Vec<String>,
+    view_formats: Vec<Format>,
 }
 
 fn parse_texture_dimension(s: Option<&str>) -> wgpu::TextureDimension {
@@ -1771,14 +1920,17 @@ pub unsafe extern "C" fn js_webgpu_device_create_texture(
     };
     let desc: TextureDescriptor = match serde_json::from_str(&json) {
         Ok(d) => d,
-        Err(_) => return 0,
+        Err(e) => {
+            report_on(device_handle, format!("createTexture: {e}"));
+            return 0;
+        }
     };
 
     with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
         let view_formats: Vec<wgpu::TextureFormat> = desc
             .view_formats
             .iter()
-            .map(|s| parse_texture_format(s))
+            .map(|f| f.0)
             .collect();
         let texture = d.0.create_texture(&wgpu::TextureDescriptor {
             label: desc.label.as_deref(),
@@ -1790,11 +1942,11 @@ pub unsafe extern "C" fn js_webgpu_device_create_texture(
             mip_level_count: desc.mip_level_count.max(1),
             sample_count: desc.sample_count.max(1),
             dimension: parse_texture_dimension(desc.dimension.as_deref()),
-            format: parse_texture_format(&desc.format),
+            format: desc.format.0,
             usage: wgpu::TextureUsages::from_bits_truncate(desc.usage),
             view_formats: &view_formats,
         });
-        register_handle(WGPUTexture(texture))
+        register_handle(WGPUTexture(texture, d.0.clone()))
     }))
     .unwrap_or(0)
 }
@@ -1804,7 +1956,7 @@ struct TextureViewDescriptor {
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
-    format: Option<String>,
+    format: Option<Format>,
     #[serde(rename = "dimension", default)]
     dimension: Option<String>,
     #[serde(rename = "aspect", default)]
@@ -1839,16 +1991,32 @@ pub unsafe extern "C" fn js_webgpu_texture_create_view(
     texture_handle: Handle,
     descriptor_ptr: *const StringHeader,
 ) -> Handle {
-    let parsed: TextureViewDescriptor = match read_str(descriptor_ptr) {
-        Some(json) if !json.is_empty() => serde_json::from_str(&json).unwrap_or_default(),
-        _ => TextureViewDescriptor::default(),
+    let parsed: Result<TextureViewDescriptor, String> = match read_str(descriptor_ptr) {
+        Some(json) if !json.is_empty() && json != "undefined" && json != "null" => {
+            serde_json::from_str(&json).map_err(|e| format!("createView: {e}"))
+        }
+        _ => Ok(TextureViewDescriptor::default()),
+    };
+    let parsed = match parsed {
+        Ok(p) => p,
+        Err(why) => {
+            // A descriptor that cannot be read gives no view: a validation
+            // error on the texture's device.
+            let reported = with_handle::<WGPUTexture, _, _>(texture_handle, |t| {
+                t.1.report_validation_error(why.clone())
+            });
+            if reported.is_none() {
+                eprintln!("webgpu: {why}");
+            }
+            return 0;
+        }
     };
 
     // Build + register a view from whichever texture the handle names.
     let make = |tex: &wgpu::Texture| -> Handle {
         let view = guarded(None, || Some(tex.create_view(&wgpu::TextureViewDescriptor {
             label: parsed.label.as_deref(),
-            format: parsed.format.as_deref().map(parse_texture_format),
+            format: parsed.format.map(|f| f.0),
             dimension: parsed
                 .dimension
                 .as_deref()
@@ -2034,6 +2202,8 @@ struct PrimitiveStateDesc {
     front_face: Option<String>,
     #[serde(rename = "cullMode", default)]
     cull_mode: Option<String>,
+    #[serde(rename = "unclippedDepth", default)]
+    unclipped_depth: bool,
 }
 
 #[derive(Deserialize)]
@@ -2050,7 +2220,7 @@ struct StencilFaceStateDesc {
 
 #[derive(Deserialize)]
 struct DepthStencilStateDesc {
-    format: String,
+    format: Format,
     #[serde(rename = "depthWriteEnabled", default)]
     depth_write_enabled: bool,
     #[serde(rename = "depthCompare", default)]
@@ -2105,7 +2275,7 @@ struct BlendStateDesc {
 
 #[derive(Deserialize)]
 struct ColorTargetStateDesc {
-    format: String,
+    format: Format,
     #[serde(default)]
     blend: Option<BlendStateDesc>,
     #[serde(rename = "writeMask", default = "default_write_mask_u32")]
@@ -2333,13 +2503,13 @@ unsafe fn build_render_pipeline(
             .map(parse_index_format),
         front_face: parse_front_face(desc.primitive.front_face.as_deref()),
         cull_mode: parse_cull_mode(desc.primitive.cull_mode.as_deref()),
-        unclipped_depth: false,
+        unclipped_depth: desc.primitive.unclipped_depth,
         polygon_mode: wgpu::PolygonMode::Fill,
         conservative: false,
     };
 
     let depth_stencil = desc.depth_stencil.as_ref().map(|ds| wgpu::DepthStencilState {
-        format: parse_texture_format(&ds.format),
+        format: ds.format.0,
         depth_write_enabled: Some(ds.depth_write_enabled),
         depth_compare: Some(
             ds.depth_compare
@@ -2374,7 +2544,7 @@ unsafe fn build_render_pipeline(
                 .iter()
                 .map(|t| {
                     t.as_ref().map(|t| wgpu::ColorTargetState {
-                        format: parse_texture_format(&t.format),
+                        format: t.format.0,
                         blend: t.blend.as_ref().map(|b| wgpu::BlendState {
                             color: parse_blend_component(&b.color),
                             alpha: parse_blend_component(&b.alpha),
@@ -2472,7 +2642,10 @@ pub unsafe extern "C" fn js_webgpu_device_create_render_pipeline(
     };
     let desc: RenderPipelineDescriptor = match serde_json::from_str(&json) {
         Ok(d) => d,
-        Err(_) => return 0,
+        Err(e) => {
+            report_on(device_handle, format!("createRenderPipeline: {e}"));
+            return 0;
+        }
     };
     let Some((layout_ptr, vmod_ptr, fmod_ptr, _)) = resolve_render_pipeline_handles(&desc) else {
         return 0;
@@ -3928,7 +4101,7 @@ pub unsafe extern "C" fn js_webgpu_surface_configure(
     #[derive(Deserialize)]
     struct CanvasConfig {
         device: Handle,
-        format: String,
+        format: Format,
         #[serde(default)]
         usage: Option<u32>,
         #[serde(rename = "alphaMode", default)]
@@ -3938,7 +4111,7 @@ pub unsafe extern "C" fn js_webgpu_surface_configure(
         #[serde(rename = "presentMode", default)]
         present_mode: Option<String>,
         #[serde(rename = "viewFormats", default)]
-        view_formats: Vec<String>,
+        view_formats: Vec<Format>,
     }
 
     let Some(json) = read_str(descriptor_ptr) else {
@@ -3955,7 +4128,7 @@ pub unsafe extern "C" fn js_webgpu_surface_configure(
             .usage
             .map(wgpu::TextureUsages::from_bits_truncate)
             .unwrap_or(wgpu::TextureUsages::RENDER_ATTACHMENT),
-        format: parse_texture_format(&cfg.format),
+        format: cfg.format.0,
         width: cfg.width.max(1),
         height: cfg.height.max(1),
         present_mode: parse_present_mode(cfg.present_mode.as_deref()),
@@ -3963,7 +4136,7 @@ pub unsafe extern "C" fn js_webgpu_surface_configure(
         view_formats: cfg
             .view_formats
             .iter()
-            .map(|s| parse_texture_format(s))
+            .map(|f| f.0)
             .collect(),
         desired_maximum_frame_latency: 2,
     };
@@ -4459,20 +4632,22 @@ mod tests {
     }
 
     #[test]
-    fn parse_format_known_and_fallback() {
+    fn parse_format_known_and_unknown() {
+        assert!(matches!(parse_texture_format("rgba8unorm"), Some(wgpu::TextureFormat::Rgba8Unorm)));
+        assert!(matches!(parse_texture_format("depth32float"), Some(wgpu::TextureFormat::Depth32Float)));
         assert!(matches!(
-            parse_texture_format("rgba8unorm"),
-            wgpu::TextureFormat::Rgba8Unorm
+            parse_texture_format("bc1-rgba-unorm-srgb"),
+            Some(wgpu::TextureFormat::Bc1RgbaUnormSrgb)
         ));
         assert!(matches!(
-            parse_texture_format("depth32float"),
-            wgpu::TextureFormat::Depth32Float
+            parse_texture_format("astc-10x8-unorm-srgb"),
+            Some(wgpu::TextureFormat::Astc {
+                block: wgpu::AstcBlock::B10x8,
+                channel: wgpu::AstcChannel::UnormSrgb
+            })
         ));
-        // Unknown format falls back to rgba8unorm — see fn doc comment.
-        assert!(matches!(
-            parse_texture_format("definitely-not-a-format"),
-            wgpu::TextureFormat::Rgba8Unorm
-        ));
+        assert!(parse_texture_format("astc-3x3-unorm").is_none());
+        assert!(parse_texture_format("definitely-not-a-format").is_none());
     }
 
     #[test]
@@ -4565,9 +4740,9 @@ mod tests {
         assert_eq!(d.size.width, 256);
         assert_eq!(d.size.height, 256);
         assert_eq!(d.size.depth_or_array_layers, 1); // default
-        assert_eq!(d.format, "rgba8unorm");
+        assert_eq!(d.format.0, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!(d.usage, 18);
-        assert_eq!(d.view_formats, vec!["rgba8unorm-srgb".to_string()]);
+        assert_eq!(d.view_formats, vec![Format(wgpu::TextureFormat::Rgba8UnormSrgb)]);
     }
 
     #[test]
