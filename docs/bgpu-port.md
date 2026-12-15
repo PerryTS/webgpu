@@ -53,12 +53,12 @@ The 69 exported `js_webgpu_*` functions, grouped. "Same" means the call exists i
 | `device_create_render_pipeline`, `…_async` | `Device::create_render_pipeline` | Same. Stencil state works on Metal since engine #465. |
 | `render_pipeline_get_bind_group_layout` | `RenderPipeline::get_bind_group_layout` | Same (engine #464). A group the shader leaves out is an empty layout; an index past the limit is a validation error. |
 | `device_create_command_encoder`, `command_encoder_finish` | `Device::create_command_encoder`, `CommandEncoder::finish` | Same. |
-| `command_encoder_begin_compute_pass`, `compute_pass_set_pipeline`, `…_set_bind_group`, `…_set_bind_group_dyn`, `…_dispatch_workgroups`, `…_end` | `CommandEncoder::begin_compute_pass` + `ComputePass::forget_lifetime`, the pass's calls | The calls are the same. **No `forget_lifetime`** (gap 8): the binding records the pass and replays it into a bgpu pass at `end`. |
-| `command_encoder_begin_render_pass`, `render_pass_end` | `CommandEncoder::begin_render_pass(&RenderPassDescriptor)` + `forget_lifetime` | **bgpu's own shape:** `begin_render(&RenderTargets)` with `ColorTarget` / `DepthTarget`. Recorded and replayed as for compute. `resolveTarget` maps to `ColorTarget::with_resolve_target` (engine #462). `stencilLoadOp` / `stencilStoreOp` map to `DepthTarget::with_stencil` (engine #465). **Missing from `RenderTargets`:** read-only depth/stencil (gap 10). `occlusionQuerySet` maps to `begin_render_occluded` (engine #467). |
+| `command_encoder_begin_compute_pass`, `compute_pass_set_pipeline`, `…_set_bind_group`, `…_set_bind_group_dyn`, `…_dispatch_workgroups`, `…_end` | `CommandEncoder::begin_compute_pass` + `ComputePass::forget_lifetime`, the pass's calls | The calls are the same. `forget_lifetime` is bgpu's owned pass (`into_compute_pass`, engine #476, #481): the pass owns the encoder until `end` gives it back. |
+| `command_encoder_begin_render_pass`, `render_pass_end` | `CommandEncoder::begin_render_pass(&RenderPassDescriptor)` + `forget_lifetime` | **bgpu's own shape:** `begin_render(&RenderTargets)` with `ColorTarget` / `DepthTarget`. An owned pass (`into_render_pass`) as for compute. `resolveTarget` maps to `ColorTarget::with_resolve_target` (engine #462). `stencilLoadOp` / `stencilStoreOp` map to `DepthTarget::with_stencil` (engine #465). `depthReadOnly` / `stencilReadOnly` map to `read_only_depth` / `read_only_stencil` (engine #471). `occlusionQuerySet` maps to `begin_render_occluded` (engine #467). |
 | `render_pass_set_pipeline`, `…_set_bind_group`, `…_set_bind_group_dyn`, `…_set_vertex_buffer`, `…_set_index_buffer`, `…_draw`, `…_draw_indexed`, `…_set_viewport`, `…_set_scissor_rect` | `RenderPass::*` | Same. |
-| `render_pass_set_blend_constant` | `RenderPass::set_blend_constant` | Same (engine #469). Recorded and replayed with the pass. The `constant` blend factors work on Metal since engine #470. |
-| `render_pass_set_stencil_reference` | `RenderPass::set_stencil_reference` | Same (engine #465). Recorded and replayed with the pass. |
-| `render_pass_begin_occlusion_query`, `…_end_occlusion_query` | `RenderPass::{begin,end}_occlusion_query` | Same (engine #467). Recorded and replayed with the pass. Metal and D3D12 give 0 or non-zero, Vulkan a count. |
+| `render_pass_set_blend_constant` | `RenderPass::set_blend_constant` | Same (engine #469). The `constant` blend factors work on Metal since engine #470. |
+| `render_pass_set_stencil_reference` | `RenderPass::set_stencil_reference` | Same (engine #465). |
+| `render_pass_begin_occlusion_query`, `…_end_occlusion_query` | `RenderPass::{begin,end}_occlusion_query` | Same (engine #467). Metal and D3D12 give 0 or non-zero, Vulkan a count. |
 | `device_create_query_set`, `query_set_destroy`, `command_encoder_resolve_query_set` | `Device::create_query_set`, `CommandEncoder::resolve_query_set` | Same, occlusion included since engine #467. |
 | `command_encoder_copy_buffer_to_buffer`, `…_copy_buffer_to_texture`, `…_copy_texture_to_buffer`, `…_copy_texture_to_texture`, `queue_write_texture` | `CommandEncoder::copy_*`, `Queue::write_texture` | Same (`TexelCopyTextureInfo`, `TexelCopyBufferInfo`, `TexelCopyBufferLayout`: renamed). |
 | `queue_submit`, `queue_write_buffer`, `queue_on_submitted_work_done`, `device_poll` | `Queue::submit`, `Queue::write_buffer`, `Queue::on_submitted_work_done`, `Device::poll` | Same (`PollType`: renamed). |
@@ -90,8 +90,8 @@ Numbered as RFC 0004 section 6 orders them. None of these is patched in the engi
      *Closed by engine #462.*
    - **Owned passes.** `RenderPass<'encoder>` and `ComputePass<'encoder>` borrow the encoder and have no
      `forget_lifetime` (wgpu ≥ 23). A binding that hands passes to a garbage-collected language must hold them
-     apart from the encoder; this one records and replays.
-   - **Read-only depth/stencil attachments** in `DepthTarget`.
+     apart from the encoder. *Closed by engine #476 and #481 (owned passes).*
+   - **Read-only depth/stencil attachments** in `DepthTarget`. *Closed by engine #471.*
    - **`assert!` for misuse.** Out-of-range slices, reading a buffer without `MAP_READ`, a bind-group index
      past the layout, occlusion query sets: each panics. A WebGPU program needs these as errors.
 
@@ -103,7 +103,6 @@ Numbered as RFC 0004 section 6 orders them. None of these is patched in the engi
 - **Panics.** Every call that reaches bgpu runs inside `guarded`: a panic is caught at the FFI boundary (its
   message is printed), and a creating call returns `0`, the invalid handle. Without it, a panic unwinding out of
   an `extern "C"` function aborts the process.
-- **Read-only depth/stencil** (gap 10): `depthReadOnly` / `stencilReadOnly` are parsed, and an attachment without
-  ops is loaded and stored, so it behaves as a writable one until bgpu has read-only attachments.
-- **Passes** record their commands and replay them at `end`, in order, since WebGPU locks the encoder while a
-  pass is open.
+- **Passes** own the encoder while open (bgpu's owned passes); `end` gives it back. A call on the encoder in
+  between is WebGPU's "encoder is locked" validation error (`Device::report_validation_error`, engine #481), and
+  the encoder is invalid from then on: its `finish` fails.

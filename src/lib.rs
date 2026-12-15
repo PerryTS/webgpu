@@ -131,22 +131,122 @@ pub struct WGPUPipelineLayout(pub PipelineLayout);
 pub struct WGPUBindGroup(pub BindGroup);
 pub struct WGPUComputePipeline(pub ComputePipeline);
 pub struct WGPURenderPipeline(pub wgpu::RenderPipeline);
-pub struct WGPUCommandEncoder(pub Mutex<Option<CommandEncoder>>);
-/// A compute pass between `beginComputePass` and `end`. bgpu's passes
-/// borrow their encoder (`ComputePass<'encoder>`) and have no
-/// `forget_lifetime`, so a pass cannot live in the handle registry beside
-/// its encoder. The pass records its commands instead (bgpu's objects are
-/// reference-counted clones) and `end` replays them into a real bgpu pass
-/// on the encoder. WebGPU locks the encoder while a pass is open, so
-/// replaying at `end` keeps the commands in order.
-pub struct WGPUComputePass(pub Mutex<Option<ComputePassRecording>>);
-/// A render pass between `beginRenderPass` and `end`; see [`WGPUComputePass`].
-pub struct WGPURenderPass(pub Mutex<Option<RenderPassRecording>>);
+/// The encoder, and its device, which reports the errors of calls on it.
+/// WebGPU locks the encoder while a pass is open: the pass then owns it
+/// (bgpu's owned passes, `into_render_pass` / `into_compute_pass`) and
+/// gives it back at `end`.
+pub struct WGPUCommandEncoder(pub Mutex<EncoderSlot>, pub Device);
 
-pub struct ComputePassRecording {
+pub enum EncoderSlot {
+    /// Takes commands.
+    Open(CommandEncoder),
+    /// A pass owns the encoder. `misused`: a call came while it was
+    /// locked, so the encoder is invalid when the pass gives it back.
+    Locked { misused: bool },
+    /// Invalid (WebGPU): `finish` fails.
+    Invalid,
+    /// `finish` has run.
+    Finished,
+}
+
+impl WGPUCommandEncoder {
+    /// The encoder for `call`, or `None` after reporting why it cannot
+    /// take one: a pass has it locked (which also invalidates it, as
+    /// WebGPU says), or it has finished. Calls on an invalid encoder are
+    /// dropped quietly; `finish` reports it.
+    fn open<'a>(&self, slot: &'a mut EncoderSlot, call: &str) -> Option<&'a mut CommandEncoder> {
+        match slot {
+            EncoderSlot::Open(encoder) => return Some(encoder),
+            EncoderSlot::Locked { misused } => {
+                *misused = true;
+                self.1.report_validation_error(format!(
+                    "{call}: the command encoder is locked while a pass is open"
+                ));
+            }
+            EncoderSlot::Finished => self
+                .1
+                .report_validation_error(format!("{call}: the command encoder has finished")),
+            EncoderSlot::Invalid => {}
+        }
+        None
+    }
+
+    /// The encoder for a pass to own, leaving the slot locked; or `None`
+    /// after reporting, as `open`.
+    fn take_for_pass(&self, slot: &mut EncoderSlot, call: &str) -> Option<CommandEncoder> {
+        if !matches!(slot, EncoderSlot::Open(_)) {
+            self.open(slot, call);
+            return None;
+        }
+        match std::mem::replace(slot, EncoderSlot::Locked { misused: false }) {
+            EncoderSlot::Open(encoder) => Some(encoder),
+            _ => unreachable!(),
+        }
+    }
+
+    /// The encoder back from an ended pass (`None`: the pass panicked and
+    /// took it along). Invalid if it was misused while locked.
+    fn give_back(&self, slot: &mut EncoderSlot, encoder: Option<CommandEncoder>) {
+        *slot = match (std::mem::replace(slot, EncoderSlot::Invalid), encoder) {
+            (EncoderSlot::Locked { misused: false }, Some(encoder)) => EncoderSlot::Open(encoder),
+            _ => EncoderSlot::Invalid,
+        };
+    }
+}
+
+/// A pass between `begin*Pass` and `end`: bgpu's owned pass, which holds
+/// the encoder, and the encoder's handle to give it back to.
+pub struct LivePass<P> {
     encoder_handle: Handle,
-    label: Option<String>,
-    commands: Vec<ComputeCommand>,
+    pass: P,
+}
+
+/// A compute pass between `beginComputePass` and `end`.
+pub struct WGPUComputePass(pub Mutex<Option<LivePass<wgpu::OwnedComputePass>>>);
+/// A render pass between `beginRenderPass` and `end`.
+pub struct WGPURenderPass(pub Mutex<Option<LivePass<wgpu::OwnedRenderPass>>>);
+
+impl LivePass<wgpu::OwnedComputePass> {
+    fn record(&mut self, command: ComputeCommand) {
+        guarded((), || self.pass.with(|pass| apply_compute(pass, &command)));
+    }
+}
+
+impl LivePass<wgpu::OwnedRenderPass> {
+    fn record(&mut self, command: RenderCommand) {
+        guarded((), || self.pass.with(|pass| apply_render(pass, &command)));
+    }
+}
+
+fn apply_compute(pass: &mut wgpu::ComputePass<'_>, command: &ComputeCommand) {
+    match command {
+        ComputeCommand::SetPipeline(p) => pass.set_pipeline(p),
+        ComputeCommand::SetBindGroup(i, g, offsets) => pass.set_bind_group(*i, g, offsets),
+        ComputeCommand::Dispatch(x, y, z) => pass.dispatch_workgroups(*x, *y, *z),
+    }
+}
+
+fn apply_render(pass: &mut wgpu::RenderPass<'_>, command: &RenderCommand) {
+    match command {
+        RenderCommand::SetPipeline(p) => pass.set_pipeline(p),
+        RenderCommand::SetBindGroup(i, g, offsets) => pass.set_bind_group(*i, g, offsets),
+        RenderCommand::SetVertexBuffer(slot, b, off, size) => {
+            pass.set_vertex_buffer(*slot, buffer_part(b, *off, *size))
+        }
+        RenderCommand::SetIndexBuffer(b, format, off, size) => {
+            pass.set_index_buffer(buffer_part(b, *off, *size), *format)
+        }
+        RenderCommand::Draw(v, i) => pass.draw(v.clone(), i.clone()),
+        RenderCommand::DrawIndexed(ix, base, i) => pass.draw_indexed(ix.clone(), *base, i.clone()),
+        RenderCommand::SetViewport([x, y, w, h, near, far]) => {
+            pass.set_viewport(*x, *y, *w, *h, *near, *far)
+        }
+        RenderCommand::SetScissorRect(x, y, w, h) => pass.set_scissor_rect(*x, *y, *w, *h),
+        RenderCommand::SetStencilReference(reference) => pass.set_stencil_reference(*reference),
+        RenderCommand::SetBlendConstant(colour) => pass.set_blend_constant(*colour),
+        RenderCommand::BeginOcclusionQuery(index) => pass.begin_occlusion_query(*index),
+        RenderCommand::EndOcclusionQuery => pass.end_occlusion_query(),
+    }
 }
 
 enum ComputeCommand {
@@ -155,18 +255,7 @@ enum ComputeCommand {
     Dispatch(u32, u32, u32),
 }
 
-pub struct RenderPassRecording {
-    encoder_handle: Handle,
-    label: Option<String>,
-    /// View, load, store, and the resolve target if any.
-    color: Vec<Option<ColorRecording>>,
-    /// View, depth load and store, and the stencil's if the pass says them.
-    depth: Option<DepthRecording>,
-    /// WebGPU's `occlusionQuerySet`.
-    occlusion: Option<wgpu::QuerySet>,
-    commands: Vec<RenderCommand>,
-}
-
+/// View, load, store, and the resolve target if any.
 type ColorRecording = (
     wgpu::TextureView,
     wgpu::LoadOp<wgpu::Color>,
@@ -174,6 +263,7 @@ type ColorRecording = (
     Option<wgpu::TextureView>,
 );
 
+/// View, depth load and store, and the stencil's if the pass says them.
 type DepthRecording = (
     wgpu::TextureView,
     wgpu::LoadOp<f32>,
@@ -1182,29 +1272,38 @@ pub extern "C" fn js_webgpu_device_create_command_encoder(device_handle: Handle)
         let encoder = d
             .0
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        register_handle(WGPUCommandEncoder(Mutex::new(Some(encoder))))
+        register_handle(WGPUCommandEncoder(Mutex::new(EncoderSlot::Open(encoder)), d.0.clone()))
     }))
     .unwrap_or(0)
 }
 
 /// `encoder.beginComputePass() -> GPUComputePassEncoder` — synchronous.
-/// The pass records its commands, and `pass.end()` replays them into a
-/// bgpu pass on the encoder (see [`WGPUComputePass`]). The user is
-/// obligated (per spec) to `pass.end()` before `encoder.finish()`.
+/// The pass owns the encoder until `pass.end()` gives it back (see
+/// [`WGPUCommandEncoder`]).
 #[no_mangle]
 pub extern "C" fn js_webgpu_command_encoder_begin_compute_pass(
     encoder_handle: Handle,
 ) -> Handle {
-    let open = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| ce.0.lock().is_some())
-        .unwrap_or(false);
-    if !open {
-        return 0;
-    }
-    register_handle(WGPUComputePass(Mutex::new(Some(ComputePassRecording {
-        encoder_handle,
-        label: None,
-        commands: Vec::new(),
-    }))))
+    with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
+        let mut slot = ce.0.lock();
+        let Some(encoder) = ce.take_for_pass(&mut slot, "beginComputePass") else {
+            return 0;
+        };
+        let pass = guarded(None, || {
+            Some(encoder.into_compute_pass(|e| {
+                e.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes: None,
+                })
+            }))
+        });
+        let Some(pass) = pass else {
+            *slot = EncoderSlot::Invalid;
+            return 0;
+        };
+        register_handle(WGPUComputePass(Mutex::new(Some(LivePass { encoder_handle, pass }))))
+    })
+    .unwrap_or(0)
 }
 
 /// `encoder.copyBufferToBuffer(src, srcOffset, dst, dstOffset, size)` —
@@ -1221,7 +1320,7 @@ pub extern "C" fn js_webgpu_command_encoder_copy_buffer_to_buffer(
 ) {
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else { return };
+        let Some(encoder) = ce.open(&mut slot, "copyBufferToBuffer") else { return };
         // Resolve both buffers; we deliberately don't bail silently if
         // either is unknown — wgpu will surface a validation error via
         // the device's error scope, which is the spec-correct path.
@@ -1242,14 +1341,32 @@ pub extern "C" fn js_webgpu_command_encoder_copy_buffer_to_buffer(
 }
 
 /// `encoder.finish() -> GPUCommandBuffer` — synchronous. Consumes the
-/// encoder; subsequent calls on the encoder handle are no-ops.
+/// encoder; a later call on it is a validation error. An invalid or
+/// locked encoder finishes into no command buffer (`0`), with a
+/// validation error.
 #[no_mangle]
 pub extern "C" fn js_webgpu_command_encoder_finish(encoder_handle: Handle) -> Handle {
     with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
-        let encoder = match ce.0.lock().take() {
-            Some(e) => e,
-            None => return 0,
+        let mut slot = ce.0.lock();
+        let encoder = match std::mem::replace(&mut *slot, EncoderSlot::Finished) {
+            EncoderSlot::Open(e) => e,
+            EncoderSlot::Locked { .. } => {
+                *slot = EncoderSlot::Locked { misused: true };
+                ce.1.report_validation_error(
+                    "finish: the command encoder is locked while a pass is open",
+                );
+                return 0;
+            }
+            EncoderSlot::Invalid => {
+                ce.1.report_validation_error("finish: the command encoder is invalid");
+                return 0;
+            }
+            EncoderSlot::Finished => {
+                ce.1.report_validation_error("finish: the command encoder has finished");
+                return 0;
+            }
         };
+        drop(slot);
         let Some(cb) = guarded(None, || Some(encoder.finish())) else {
             return 0;
         };
@@ -1268,7 +1385,7 @@ pub extern "C" fn js_webgpu_compute_pass_set_pipeline(
         let mut slot = cp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let _ = with_handle::<WGPUComputePipeline, _, _>(pipeline_handle, |p| {
-            pass.commands.push(ComputeCommand::SetPipeline(p.0.clone()));
+            pass.record(ComputeCommand::SetPipeline(p.0.clone()));
         });
     });
 }
@@ -1286,8 +1403,7 @@ pub extern "C" fn js_webgpu_compute_pass_set_bind_group(
         let mut slot = cp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let _ = with_handle::<WGPUBindGroup, _, _>(bind_group_handle, |bg| {
-            pass.commands
-                .push(ComputeCommand::SetBindGroup(index, bg.0.clone(), Vec::new()));
+            pass.record(ComputeCommand::SetBindGroup(index, bg.0.clone(), Vec::new()));
         });
     });
 }
@@ -1305,37 +1421,21 @@ pub extern "C" fn js_webgpu_compute_pass_dispatch_workgroups(
     let _ = with_handle::<WGPUComputePass, _, _>(pass_handle, |cp| {
         let mut slot = cp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.commands
-            .push(ComputeCommand::Dispatch(x.max(1), y.max(1), z.max(1)));
+        pass.record(ComputeCommand::Dispatch(x.max(1), y.max(1), z.max(1)));
     });
 }
 
-/// `pass.end()` — synchronous. Replays the recorded commands into a
-/// bgpu compute pass on the encoder. After `end()` the pass handle is
-/// dead; subsequent set/dispatch calls are no-ops.
+/// `pass.end()` — synchronous. Ends the bgpu pass and gives the encoder
+/// back. After `end()` the pass handle is dead.
 #[no_mangle]
 pub extern "C" fn js_webgpu_compute_pass_end(pass_handle: Handle) {
-    let recording = take_handle::<WGPUComputePass>(pass_handle).and_then(|p| p.0.into_inner());
+    let live = take_handle::<WGPUComputePass>(pass_handle).and_then(|p| p.0.into_inner());
     drop_handle(pass_handle);
-    let Some(rec) = recording else { return };
-    let _ = with_handle::<WGPUCommandEncoder, _, _>(rec.encoder_handle, |ce| {
-        let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else { return };
-        guarded((), || {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: rec.label.as_deref(),
-                timestamp_writes: None,
-            });
-            for command in &rec.commands {
-                match command {
-                    ComputeCommand::SetPipeline(p) => pass.set_pipeline(p),
-                    ComputeCommand::SetBindGroup(i, g, offsets) => {
-                        pass.set_bind_group(*i, g, offsets)
-                    }
-                    ComputeCommand::Dispatch(x, y, z) => pass.dispatch_workgroups(*x, *y, *z),
-                }
-            }
-        });
+    let Some(live) = live else { return };
+    let LivePass { encoder_handle, pass } = live;
+    let encoder = guarded(None, || Some(pass.end()));
+    let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
+        ce.give_back(&mut ce.0.lock(), encoder);
     });
 }
 
@@ -2612,10 +2712,8 @@ fn parse_store_op(s: Option<&str>) -> wgpu::StoreOp {
 }
 
 /// `encoder.beginRenderPass(descriptor) -> GPURenderPassEncoder` —
-/// synchronous. Records like `beginComputePass` (see [`WGPURenderPass`]):
-/// the targets are kept and the bgpu pass begins at `pass.end()`. The
-/// user is obligated (per spec) to `pass.end()` before
-/// `encoder.finish()`.
+/// synchronous. The pass owns the encoder until `pass.end()` gives it
+/// back (see [`WGPUCommandEncoder`]).
 ///
 /// # Safety
 ///
@@ -2678,17 +2776,11 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
         None => None,
     };
 
-    let open = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| ce.0.lock().is_some())
-        .unwrap_or(false);
-    if !open {
-        return 0;
-    }
-
     if desc.occlusion_query_set.is_some() && occlusion_qs_ptr.is_none() {
         return 0;
     }
 
-    let color = desc
+    let color: Vec<Option<ColorRecording>> = desc
         .color_attachments
         .iter()
         .zip(view_ptrs.iter())
@@ -2703,7 +2795,7 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
         })
         .collect();
 
-    let depth = match (&desc.depth_stencil_attachment, depth_view_ptr) {
+    let depth: Option<DepthRecording> = match (&desc.depth_stencil_attachment, depth_view_ptr) {
         (Some(d), Some(vp)) => {
             // A depth attachment without depth ops (stencil-only or
             // depth-read-only in the spec) loads and keeps the depth.
@@ -2737,14 +2829,59 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
         _ => None,
     };
 
-    register_handle(WGPURenderPass(Mutex::new(Some(RenderPassRecording {
-        encoder_handle,
-        label: desc.label.clone(),
-        color,
-        depth,
-        occlusion: occlusion_qs_ptr.map(|q| unsafe { (*q).clone() }),
-        commands: Vec::new(),
-    }))))
+    let occlusion = occlusion_qs_ptr.map(|q| unsafe { (*q).clone() });
+
+    with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
+        let mut slot = ce.0.lock();
+        let Some(encoder) = ce.take_for_pass(&mut slot, "beginRenderPass") else {
+            return 0;
+        };
+        let pass = guarded(None, || {
+            let color: Vec<Option<wgpu::ColorTarget<'_>>> = color
+                .iter()
+                .map(|c| {
+                    c.as_ref().map(|(view, load, store, resolve)| {
+                        let target = wgpu::ColorTarget::new(view, *load, *store);
+                        match resolve {
+                            Some(r) => target.with_resolve_target(r),
+                            None => target,
+                        }
+                    })
+                })
+                .collect();
+            let depth = depth
+                .as_ref()
+                .map(|(view, load, store, stencil, (depth_ro, stencil_ro))| {
+                    let mut target = wgpu::DepthTarget::new(view, *load, *store);
+                    if let Some((sl, ss)) = stencil {
+                        target = target.with_stencil(*sl, *ss);
+                    }
+                    if *depth_ro {
+                        target = target.read_only_depth();
+                    }
+                    if *stencil_ro {
+                        target = target.read_only_stencil();
+                    }
+                    target
+                });
+            let targets = wgpu::RenderTargets {
+                label: desc.label.as_deref(),
+                color: &color,
+                depth,
+                timestamps: None,
+            };
+            Some(match &occlusion {
+                Some(queries) => encoder.into_render_pass(|e| e.begin_render_occluded(&targets, queries)),
+                None => encoder.into_render_pass(|e| e.begin_render(&targets)),
+            })
+        });
+        let Some(pass) = pass else {
+            *slot = EncoderSlot::Invalid;
+            return 0;
+        };
+        register_handle(WGPURenderPass(Mutex::new(Some(LivePass { encoder_handle, pass }))))
+    })
+    .unwrap_or(0)
 }
 
 /// `pass.setPipeline(pipeline)` for render passes.
@@ -2757,7 +2894,7 @@ pub extern "C" fn js_webgpu_render_pass_set_pipeline(
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let _ = with_handle::<WGPURenderPipeline, _, _>(pipeline_handle, |p| {
-            pass.commands.push(RenderCommand::SetPipeline(p.0.clone()));
+            pass.record(RenderCommand::SetPipeline(p.0.clone()));
         });
     });
 }
@@ -2773,8 +2910,7 @@ pub extern "C" fn js_webgpu_render_pass_set_bind_group(
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let _ = with_handle::<WGPUBindGroup, _, _>(bind_group_handle, |bg| {
-            pass.commands
-                .push(RenderCommand::SetBindGroup(index, bg.0.clone(), Vec::new()));
+            pass.record(RenderCommand::SetBindGroup(index, bg.0.clone(), Vec::new()));
         });
     });
 }
@@ -2800,8 +2936,7 @@ pub unsafe extern "C" fn js_webgpu_render_pass_set_bind_group_dyn(
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let _ = with_handle::<WGPUBindGroup, _, _>(bind_group_handle, |bg| {
-            pass.commands
-                .push(RenderCommand::SetBindGroup(index, bg.0.clone(), offsets));
+            pass.record(RenderCommand::SetBindGroup(index, bg.0.clone(), offsets));
         });
     });
 }
@@ -2826,8 +2961,7 @@ pub unsafe extern "C" fn js_webgpu_compute_pass_set_bind_group_dyn(
         let mut slot = cp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let _ = with_handle::<WGPUBindGroup, _, _>(bind_group_handle, |bg| {
-            pass.commands
-                .push(ComputeCommand::SetBindGroup(index, bg.0.clone(), offsets));
+            pass.record(ComputeCommand::SetBindGroup(index, bg.0.clone(), offsets));
         });
     });
 }
@@ -2847,8 +2981,7 @@ pub extern "C" fn js_webgpu_render_pass_set_vertex_buffer(
         let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
             let off = offset.max(0.0) as u64;
             let sz = size.max(0.0) as u64;
-            pass.commands
-                .push(RenderCommand::SetVertexBuffer(slot, b.0.clone(), off, sz));
+            pass.record(RenderCommand::SetVertexBuffer(slot, b.0.clone(), off, sz));
         });
     });
 }
@@ -2873,7 +3006,7 @@ pub unsafe extern "C" fn js_webgpu_render_pass_set_index_buffer(
         let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
             let off = offset.max(0.0) as u64;
             let sz = size.max(0.0) as u64;
-            pass.commands.push(RenderCommand::SetIndexBuffer(
+            pass.record(RenderCommand::SetIndexBuffer(
                 b.0.clone(),
                 parse_index_format(&format),
                 off,
@@ -2896,7 +3029,7 @@ pub extern "C" fn js_webgpu_render_pass_draw(
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let inst = instance_count.max(1);
-        pass.commands.push(RenderCommand::Draw(
+        pass.record(RenderCommand::Draw(
             first_vertex..first_vertex + vertex_count,
             first_instance..first_instance + inst,
         ));
@@ -2917,7 +3050,7 @@ pub extern "C" fn js_webgpu_render_pass_draw_indexed(
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let inst = instance_count.max(1);
-        pass.commands.push(RenderCommand::DrawIndexed(
+        pass.record(RenderCommand::DrawIndexed(
             first_index..first_index + index_count,
             base_vertex,
             first_instance..first_instance + inst,
@@ -2939,8 +3072,7 @@ pub extern "C" fn js_webgpu_render_pass_set_viewport(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.commands
-            .push(RenderCommand::SetViewport([x, y, w, h, min_depth, max_depth]));
+        pass.record(RenderCommand::SetViewport([x, y, w, h, min_depth, max_depth]));
     });
 }
 
@@ -2956,7 +3088,7 @@ pub extern "C" fn js_webgpu_render_pass_set_scissor_rect(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.commands.push(RenderCommand::SetScissorRect(x, y, w, h));
+        pass.record(RenderCommand::SetScissorRect(x, y, w, h));
     });
 }
 
@@ -2973,7 +3105,7 @@ pub extern "C" fn js_webgpu_render_pass_set_blend_constant(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.commands.push(RenderCommand::SetBlendConstant(wgpu::Color { r, g, b, a }));
+        pass.record(RenderCommand::SetBlendConstant(wgpu::Color { r, g, b, a }));
     });
 }
 
@@ -2986,7 +3118,7 @@ pub extern "C" fn js_webgpu_render_pass_set_stencil_reference(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.commands.push(RenderCommand::SetStencilReference(reference));
+        pass.record(RenderCommand::SetStencilReference(reference));
     });
 }
 
@@ -2999,7 +3131,7 @@ pub extern "C" fn js_webgpu_render_pass_begin_occlusion_query(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.commands.push(RenderCommand::BeginOcclusionQuery(query_index));
+        pass.record(RenderCommand::BeginOcclusionQuery(query_index));
     });
 }
 
@@ -3009,91 +3141,20 @@ pub extern "C" fn js_webgpu_render_pass_end_occlusion_query(pass_handle: Handle)
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.commands.push(RenderCommand::EndOcclusionQuery);
+        pass.record(RenderCommand::EndOcclusionQuery);
     });
 }
 
-/// `pass.end()` — begins the bgpu render pass on the encoder with the
-/// recorded targets and replays the recorded commands into it.
+/// `pass.end()` — ends the bgpu render pass and gives the encoder back.
 #[no_mangle]
 pub extern "C" fn js_webgpu_render_pass_end(pass_handle: Handle) {
-    let recording = take_handle::<WGPURenderPass>(pass_handle).and_then(|p| p.0.into_inner());
+    let live = take_handle::<WGPURenderPass>(pass_handle).and_then(|p| p.0.into_inner());
     drop_handle(pass_handle);
-    let Some(rec) = recording else { return };
-    let _ = with_handle::<WGPUCommandEncoder, _, _>(rec.encoder_handle, |ce| {
-        let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else { return };
-        guarded((), || {
-            let color: Vec<Option<wgpu::ColorTarget<'_>>> = rec
-                .color
-                .iter()
-                .map(|c| {
-                    c.as_ref().map(|(view, load, store, resolve)| {
-                        let target = wgpu::ColorTarget::new(view, *load, *store);
-                        match resolve {
-                            Some(r) => target.with_resolve_target(r),
-                            None => target,
-                        }
-                    })
-                })
-                .collect();
-            let depth = rec
-                .depth
-                .as_ref()
-                .map(|(view, load, store, stencil, (depth_ro, stencil_ro))| {
-                    let mut target = wgpu::DepthTarget::new(view, *load, *store);
-                    if let Some((sl, ss)) = stencil {
-                        target = target.with_stencil(*sl, *ss);
-                    }
-                    if *depth_ro {
-                        target = target.read_only_depth();
-                    }
-                    if *stencil_ro {
-                        target = target.read_only_stencil();
-                    }
-                    target
-                });
-            let targets = wgpu::RenderTargets {
-                label: rec.label.as_deref(),
-                color: &color,
-                depth,
-                timestamps: None,
-            };
-            let mut pass = match &rec.occlusion {
-                Some(queries) => encoder.begin_render_occluded(&targets, queries),
-                None => encoder.begin_render(&targets),
-            };
-            for command in &rec.commands {
-                match command {
-                    RenderCommand::SetPipeline(p) => pass.set_pipeline(p),
-                    RenderCommand::SetBindGroup(i, g, offsets) => {
-                        pass.set_bind_group(*i, g, offsets)
-                    }
-                    RenderCommand::SetVertexBuffer(slot, b, off, size) => {
-                        pass.set_vertex_buffer(*slot, buffer_part(b, *off, *size))
-                    }
-                    RenderCommand::SetIndexBuffer(b, format, off, size) => {
-                        pass.set_index_buffer(buffer_part(b, *off, *size), *format)
-                    }
-                    RenderCommand::Draw(v, i) => pass.draw(v.clone(), i.clone()),
-                    RenderCommand::DrawIndexed(ix, base, i) => {
-                        pass.draw_indexed(ix.clone(), *base, i.clone())
-                    }
-                    RenderCommand::SetViewport([x, y, w, h, near, far]) => {
-                        pass.set_viewport(*x, *y, *w, *h, *near, *far)
-                    }
-                    RenderCommand::SetScissorRect(x, y, w, h) => {
-                        pass.set_scissor_rect(*x, *y, *w, *h)
-                    }
-                    RenderCommand::SetStencilReference(reference) => {
-                        pass.set_stencil_reference(*reference)
-                    }
-                    RenderCommand::SetBlendConstant(colour) => pass.set_blend_constant(*colour),
-                    RenderCommand::BeginOcclusionQuery(index) => pass.begin_occlusion_query(*index),
-                    RenderCommand::EndOcclusionQuery => pass.end_occlusion_query(),
-                }
-            }
-        });
+    let Some(live) = live else { return };
+    let LivePass { encoder_handle, pass } = live;
+    let encoder = guarded(None, || Some(pass.end()));
+    let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
+        ce.give_back(&mut ce.0.lock(), encoder);
     });
 }
 
@@ -3166,7 +3227,7 @@ pub extern "C" fn js_webgpu_command_encoder_resolve_query_set(
 ) {
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else { return };
+        let Some(encoder) = ce.open(&mut slot, "resolveQuerySet") else { return };
         let _ = with_handle::<WGPUQuerySet, _, _>(query_set, |qs| {
             let _ = with_handle::<WGPUBuffer, _, _>(destination, |b| {
                 guarded((), || {
@@ -3345,7 +3406,7 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_copy_buffer_to_texture(
 
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else { return };
+        let Some(encoder) = ce.open(&mut slot, "copyBufferToTexture") else { return };
         let _ = with_handle::<WGPUBuffer, _, _>(call.source.buffer, |sb| {
             let _ = with_handle::<WGPUTexture, _, _>(call.destination.texture, |dt| {
                 let dorigin = call.destination.origin.clone().unwrap_or_default();
@@ -3409,7 +3470,7 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_copy_texture_to_buffer(
 
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else { return };
+        let Some(encoder) = ce.open(&mut slot, "copyTextureToBuffer") else { return };
         let _ = with_handle::<WGPUTexture, _, _>(call.source.texture, |st| {
             let _ = with_handle::<WGPUBuffer, _, _>(call.destination.buffer, |db| {
                 let sorigin = call.source.origin.clone().unwrap_or_default();
@@ -3473,7 +3534,7 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_copy_texture_to_texture(
 
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else { return };
+        let Some(encoder) = ce.open(&mut slot, "copyTextureToTexture") else { return };
         let _ = with_handle::<WGPUTexture, _, _>(call.source.texture, |st| {
             let _ = with_handle::<WGPUTexture, _, _>(call.destination.texture, |dt| {
                 let sorigin = call.source.origin.clone().unwrap_or_default();
