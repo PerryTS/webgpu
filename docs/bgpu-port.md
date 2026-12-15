@@ -50,9 +50,15 @@ Vulkan on any target (in the app's `perry.toml`: `[native-library."@perryts/webg
   pipeline without `multisample` had sample mask 0, which Vulkan honours by drawing nothing.
 - **Windows (Direct3D 12):** all nine examples compile and link from macOS (PE32+ x86-64; imports `d3d12.dll`,
   `dxgi.dll`, system DLLs and `VCRUNTIME140.dll`). Not run: no Windows machine.
-- **Linux (Vulkan):** compiles; linking waits on a perry fix (`--target linux-aarch64` picked the package's macOS
-  link settings). To run in a VM on lavapipe.
-- **Android (Vulkan):** compiles to a shared library; how perry launches it without its UI host is open.
+- **Linux (Vulkan):** all nine print PASS, cross-compiled for `linux-aarch64` and run in an Ubuntu 24.04 VM on Mesa's
+  lavapipe (Vulkan 1.4). This found a binding hang the Mac hid; see below.
+- **Android (Vulkan):** all nine print PASS on the Pixel 8 emulator (Android 15, arm64). An Android program starts
+  through perry's app shell, so each example ran inside a small `perry/ui` app; `console.log` goes to logcat under the
+  tag `Perry`. The emulator offers no ETC2 or depth32float-stencil8, so `features` skips them.
+- **The hang:** perry-ffi's `with_handle` keeps the handle table's shard locked while its closure runs, and
+  `register_handle` writes to the same table. The binding created objects inside the parent's lookup, which hung
+  whenever the new id fell in the parent's shard: within a few objects on a 4-core VM, rarely on a many-core Mac. New
+  objects are now registered after the lookup returns; perry-ffi is being made safe for this too.
 - The windowed examples and the Windows surface code (the reparent rebind) have not been tried on these backends.
 
 **Status of the gaps below** (bgpu `0.1.0-alpha.2`): 7 (`destroy()`) closed (#483, #484); 9 (owned passes) closed (#476, #478, #481); 10 (read-only
