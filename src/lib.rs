@@ -533,11 +533,14 @@ pub unsafe extern "C" fn js_webgpu_device_create_buffer(
     .unwrap_or(0)
 }
 
-/// `buffer.destroy()` — releases the buffer. Idempotent.
+/// `buffer.destroy()` — bgpu frees the buffer's memory once the work
+/// before it is done (with `Validation::Full`, which every device here
+/// has). The handle stays, as WebGPU's object does: a later use of the
+/// buffer is a validation error, and a command buffer recorded with it
+/// before the destroy is refused at submit. Idempotent.
 #[no_mangle]
 pub extern "C" fn js_webgpu_buffer_destroy(buffer_handle: Handle) {
-    let _ = take_handle::<WGPUBuffer>(buffer_handle);
-    drop_handle(buffer_handle);
+    let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| guarded((), || b.0.destroy()));
 }
 
 /// `buffer.mapAsync(mode, offset, size) -> Promise<undefined>` — make
@@ -1873,11 +1876,12 @@ pub unsafe extern "C" fn js_webgpu_texture_create_view(
     .unwrap_or(0)
 }
 
-/// `texture.destroy()` — release the GPU memory. Idempotent.
+/// `texture.destroy()` — as `buffer.destroy()`: bgpu frees the memory
+/// once prior work is done, and a later use is a validation error.
+/// Idempotent.
 #[no_mangle]
 pub extern "C" fn js_webgpu_texture_destroy(texture_handle: Handle) {
-    let _ = take_handle::<WGPUTexture>(texture_handle);
-    drop_handle(texture_handle);
+    let _ = with_handle::<WGPUTexture, _, _>(texture_handle, |t| guarded((), || t.0.destroy()));
 }
 
 #[derive(Deserialize, Default)]

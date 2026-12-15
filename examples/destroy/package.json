@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-destroy",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU destroy(): later use is a validation error, earlier recordings are refused.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}
