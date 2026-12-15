@@ -112,21 +112,75 @@ try {
 if (rejected === "") failed++;
 console.log(`${rejected !== "" ? "ok  " : "FAIL"} requestDevice with no such feature: ${rejected !== "" ? rejected : "resolved"}`);
 
-// 6. A device asked for texture-compression-bc uses it without an error.
-let bc: any = null;
+// 6. Every core format makes a texture without any feature.
+const CORE = [
+  "r8unorm", "r8snorm", "r8uint", "r8sint", "r16uint", "r16sint", "r16float",
+  "rg8unorm", "rg8snorm", "rg8uint", "rg8sint", "r32uint", "r32sint", "r32float",
+  "rg16uint", "rg16sint", "rg16float", "rgba8unorm", "rgba8unorm-srgb", "rgba8snorm",
+  "rgba8uint", "rgba8sint", "bgra8unorm", "bgra8unorm-srgb", "rgb9e5ufloat",
+  "rgb10a2uint", "rgb10a2unorm", "rg11b10ufloat", "rg32uint", "rg32sint", "rg32float",
+  "rgba16uint", "rgba16sint", "rgba16float", "rgba32uint", "rgba32sint", "rgba32float",
+  "stencil8", "depth16unorm", "depth24plus", "depth24plus-stencil8", "depth32float",
+];
+function sweep(dev: any, formats: string[], what: string): Promise<void> {
+  return (async () => {
+    let bad = 0;
+    for (const format of formats) {
+      devicePushErrorScope(dev, "validation");
+      deviceCreateTexture(dev, {
+        size: { width: 4, height: 4 },
+        format,
+        usage: GPUTextureUsage.TEXTURE_BINDING,
+      } as any);
+      const popped = await devicePopErrorScope(dev);
+      if (popped !== "") {
+        bad++;
+        console.log(`FAIL ${format}: ${popped}`);
+      }
+    }
+    if (bad > 0) failed++;
+    console.log(`${bad === 0 ? "ok  " : "FAIL"} ${what}: ${formats.length - bad}/${formats.length} without an error`);
+  })();
+}
+await sweep(device, CORE, "core formats");
+
+// 7. A device asked for a compression feature makes all of its formats.
+const ASTC_BLOCKS = ["4x4", "5x4", "5x5", "6x5", "6x6", "8x5", "8x6", "8x8", "10x5", "10x6", "10x8", "10x10", "12x10", "12x12"];
+const astc: string[] = [];
+for (const b of ASTC_BLOCKS) {
+  astc.push(`astc-${b}-unorm`);
+  astc.push(`astc-${b}-unorm-srgb`);
+}
+const COMPRESSED: [string, string[]][] = [
+  ["texture-compression-bc", [
+    "bc1-rgba-unorm", "bc1-rgba-unorm-srgb", "bc2-rgba-unorm", "bc2-rgba-unorm-srgb",
+    "bc3-rgba-unorm", "bc3-rgba-unorm-srgb", "bc4-r-unorm", "bc4-r-snorm", "bc5-rg-unorm",
+    "bc5-rg-snorm", "bc6h-rgb-ufloat", "bc6h-rgb-float", "bc7-rgba-unorm", "bc7-rgba-unorm-srgb",
+  ]],
+  ["texture-compression-etc2", [
+    "etc2-rgb8unorm", "etc2-rgb8unorm-srgb", "etc2-rgb8a1unorm", "etc2-rgb8a1unorm-srgb",
+    "etc2-rgba8unorm", "etc2-rgba8unorm-srgb", "eac-r11unorm", "eac-r11snorm",
+    "eac-rg11unorm", "eac-rg11snorm",
+  ]],
+  ["texture-compression-astc", astc],
+];
+for (const [feature, formats] of COMPRESSED) {
+  let withFeature: any = null;
+  try {
+    withFeature = await adapterRequestDevice(adapter, { requiredFeatures: [feature as any] });
+  } catch (e) {
+    console.log(`skip ${feature}: ${String(e)}`);
+  }
+  if (withFeature !== null) await sweep(withFeature.device, formats, `${feature} formats`);
+}
+
+// 8. depth32float-stencil8 with its feature.
+let d32s8: any = null;
 try {
-  bc = await adapterRequestDevice(adapter, { requiredFeatures: ["texture-compression-bc"] });
+  d32s8 = await adapterRequestDevice(adapter, { requiredFeatures: ["depth32float-stencil8"] });
 } catch (e) {
-  console.log(`skip bc device: ${String(e)}`);
+  console.log(`skip depth32float-stencil8: ${String(e)}`);
 }
-if (bc !== null) {
-  devicePushErrorScope(bc.device, "validation");
-  deviceCreateTexture(bc.device, {
-    size: { width: 4, height: 4 },
-    format: "bc1-rgba-unorm",
-    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-  });
-  check("bc1 texture on a device with texture-compression-bc", await devicePopErrorScope(bc.device), false, "");
-}
+if (d32s8 !== null) await sweep(d32s8.device, ["depth32float-stencil8"], "depth32float-stencil8 with its feature");
 
 console.log(failed === 0 ? "PASS" : `FAIL (${failed})`);
