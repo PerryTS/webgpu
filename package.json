@@ -1,7 +1,7 @@
 {
   "name": "@perryts/webgpu",
   "version": "0.3.0",
-  "description": "WebGPU bindings (spec-faithful, backed by wgpu) for the Perry TypeScript-to-native compiler. Run browser-authored shaders + pipelines unmodified under perry.",
+  "description": "WebGPU bindings (spec-faithful, backed by bgpu, the Bloom engine's GPU layer) for the Perry TypeScript-to-native compiler. Run browser-authored shaders + pipelines unmodified under perry.",
   "license": "MIT",
   "types": "src/index.ts",
   "exports": {
@@ -22,7 +22,7 @@
     "perry",
     "perryts",
     "webgpu",
-    "wgpu",
+    "bgpu",
     "gpu",
     "graphics",
     "compute",
@@ -41,7 +41,7 @@
       "abiVersion": "0.5",
       "functions": [
         { "name": "js_webgpu_request_adapter",                          "params": ["i64"],                                                       "returns": "promise" },
-        { "name": "js_webgpu_adapter_request_device",                   "params": ["i64"],                                                       "returns": "promise" },
+        { "name": "js_webgpu_adapter_request_device",                   "params": ["i64", "json"],                                               "returns": "promise" },
         { "name": "js_webgpu_adapter_drop",                             "params": ["i64"],                                                       "returns": "void" },
         { "name": "js_webgpu_device_destroy",                           "params": ["i64"],                                                       "returns": "void" },
         { "name": "js_webgpu_device_poll",                              "params": ["i64"],                                                       "returns": "void" },

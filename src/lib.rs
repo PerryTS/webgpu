@@ -60,16 +60,17 @@ use perry_ffi::{
 use parking_lot::Mutex;
 use serde::Deserialize;
 use std::sync::OnceLock;
+// bgpu, imported under the name `wgpu` (Cargo.toml): its API follows wgpu 29.
 use wgpu::{
-    Adapter, BindGroup, BindGroupLayout, Buffer, CommandBuffer, CommandEncoder, ComputePass,
-    ComputePipeline, Device, Instance, MapMode, PipelineLayout, Queue, ShaderModule,
+    Adapter, BindGroup, BindGroupLayout, Buffer, CommandBuffer, CommandEncoder, ComputePipeline,
+    Device, Instance, MapMode, PipelineLayout, Queue, ShaderModule,
 };
 
 // ─── Helpers ────────────────────────────────────────────────────────
 
 fn instance() -> &'static Instance {
     static INSTANCE: OnceLock<Instance> = OnceLock::new();
-    INSTANCE.get_or_init(|| Instance::new(wgpu::InstanceDescriptor::default()))
+    INSTANCE.get_or_init(|| Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()))
 }
 
 unsafe fn read_str(ptr: *const StringHeader) -> Option<String> {
@@ -105,7 +106,13 @@ fn reject_json_err(promise: JsPromise, prefix: &str, e: serde_json::Error) {
 // own GPU resources and drops them when the wrapper drops.
 
 pub struct WGPUAdapter(pub Adapter);
-pub struct WGPUDevice(pub Device);
+/// The device, and the error scopes pushed on it. bgpu's
+/// `push_error_scope` returns a guard that is popped by value, where
+/// WebGPU pushes and pops by two separate calls; the guards wait here
+/// between the two. bgpu's scopes are per device and per thread: push
+/// and pop run on the JS thread, and the async pipeline calls carry them
+/// to their worker (`carry_error_scopes`).
+pub struct WGPUDevice(pub Device, pub Mutex<Vec<wgpu::ErrorScope>>);
 /// The queue carries its parent device's handle so
 /// `queueOnSubmittedWorkDone` can poll the right device — the spec
 /// semantics ("resolve when all submitted work has finished") need a
@@ -115,18 +122,226 @@ pub struct WGPUQueue {
     pub queue: Queue,
     pub device_handle: Handle,
 }
-pub struct WGPUBuffer(pub Buffer);
+/// The buffer, and the handle of the device that made it, which
+/// `mapAsync` polls: bgpu calls a mapping back from a device poll.
+pub struct WGPUBuffer(pub Buffer, pub Handle);
 pub struct WGPUShaderModule(pub ShaderModule);
 pub struct WGPUBindGroupLayout(pub BindGroupLayout);
 pub struct WGPUPipelineLayout(pub PipelineLayout);
 pub struct WGPUBindGroup(pub BindGroup);
 pub struct WGPUComputePipeline(pub ComputePipeline);
 pub struct WGPURenderPipeline(pub wgpu::RenderPipeline);
-pub struct WGPUCommandEncoder(pub Mutex<Option<CommandEncoder>>);
-pub struct WGPUComputePass(pub Mutex<Option<ComputePass<'static>>>);
-pub struct WGPURenderPass(pub Mutex<Option<wgpu::RenderPass<'static>>>);
+/// The encoder, and its device, which reports the errors of calls on it.
+/// WebGPU locks the encoder while a pass is open: the pass then owns it
+/// (bgpu's owned passes, `into_render_pass` / `into_compute_pass`) and
+/// gives it back at `end`.
+pub struct WGPUCommandEncoder(pub Mutex<EncoderSlot>, pub Device);
+
+pub enum EncoderSlot {
+    /// Takes commands.
+    Open(CommandEncoder),
+    /// A pass owns the encoder. `misused`: a call came while it was
+    /// locked, so the encoder is invalid when the pass gives it back.
+    Locked { misused: bool },
+    /// Invalid (WebGPU): `finish` fails.
+    Invalid,
+    /// `finish` has run.
+    Finished,
+}
+
+impl WGPUCommandEncoder {
+    /// The encoder for `call`, or `None` after reporting why it cannot
+    /// take one: a pass has it locked (which also invalidates it, as
+    /// WebGPU says), or it has finished. Calls on an invalid encoder are
+    /// dropped quietly; `finish` reports it.
+    fn open<'a>(&self, slot: &'a mut EncoderSlot, call: &str) -> Option<&'a mut CommandEncoder> {
+        match slot {
+            EncoderSlot::Open(encoder) => return Some(encoder),
+            EncoderSlot::Locked { misused } => {
+                *misused = true;
+                self.1.report_validation_error(format!(
+                    "{call}: the command encoder is locked while a pass is open"
+                ));
+            }
+            EncoderSlot::Finished => self
+                .1
+                .report_validation_error(format!("{call}: the command encoder has finished")),
+            EncoderSlot::Invalid => {}
+        }
+        None
+    }
+
+    /// The encoder for a pass to own, leaving the slot locked; or `None`
+    /// after reporting, as `open`.
+    /// A command the binding refuses: a validation error, and the encoder
+    /// is invalid from here on, so its finish gives no command buffer.
+    fn invalidate(&self, slot: &mut EncoderSlot, why: String) {
+        self.1.report_validation_error(why);
+        if matches!(slot, EncoderSlot::Locked { .. }) {
+            *slot = EncoderSlot::Locked { misused: true };
+        } else if matches!(slot, EncoderSlot::Open(_)) {
+            *slot = EncoderSlot::Invalid;
+        }
+    }
+
+    fn take_for_pass(&self, slot: &mut EncoderSlot, call: &str) -> Option<CommandEncoder> {
+        if !matches!(slot, EncoderSlot::Open(_)) {
+            self.open(slot, call);
+            return None;
+        }
+        match std::mem::replace(slot, EncoderSlot::Locked { misused: false }) {
+            EncoderSlot::Open(encoder) => Some(encoder),
+            _ => unreachable!(),
+        }
+    }
+
+    /// The encoder back from an ended pass (`None`: the pass panicked and
+    /// took it along). Invalid if it was misused while locked.
+    fn give_back(&self, slot: &mut EncoderSlot, encoder: Option<CommandEncoder>) {
+        *slot = match (std::mem::replace(slot, EncoderSlot::Invalid), encoder) {
+            (EncoderSlot::Locked { misused: false }, Some(encoder)) => EncoderSlot::Open(encoder),
+            _ => EncoderSlot::Invalid,
+        };
+    }
+}
+
+/// A pass between `begin*Pass` and `end`: bgpu's owned pass, which holds
+/// the encoder, and the encoder's handle to give it back to.
+pub struct LivePass<P> {
+    encoder_handle: Handle,
+    pass: P,
+}
+
+/// A compute pass between `beginComputePass` and `end`.
+pub struct WGPUComputePass(pub Mutex<Option<LivePass<wgpu::OwnedComputePass>>>);
+/// A render pass between `beginRenderPass` and `end`.
+pub struct WGPURenderPass(pub Mutex<Option<LivePass<wgpu::OwnedRenderPass>>>);
+
+impl LivePass<wgpu::OwnedComputePass> {
+    fn record(&mut self, command: ComputeCommand) {
+        guarded((), || self.pass.with(|pass| apply_compute(pass, &command)));
+    }
+}
+
+impl LivePass<wgpu::OwnedRenderPass> {
+    fn record(&mut self, command: RenderCommand) {
+        guarded((), || self.pass.with(|pass| apply_render(pass, &command)));
+    }
+}
+
+fn apply_compute(pass: &mut wgpu::ComputePass<'_>, command: &ComputeCommand) {
+    match command {
+        ComputeCommand::SetPipeline(p) => pass.set_pipeline(p),
+        ComputeCommand::SetBindGroup(i, g, offsets) => pass.set_bind_group(*i, g, offsets),
+        ComputeCommand::Dispatch(x, y, z) => pass.dispatch_workgroups(*x, *y, *z),
+    }
+}
+
+fn apply_render(pass: &mut wgpu::RenderPass<'_>, command: &RenderCommand) {
+    match command {
+        RenderCommand::SetPipeline(p) => pass.set_pipeline(p),
+        RenderCommand::SetBindGroup(i, g, offsets) => pass.set_bind_group(*i, g, offsets),
+        RenderCommand::SetVertexBuffer(slot, b, off, size) => {
+            pass.set_vertex_buffer(*slot, buffer_part(b, *off, *size))
+        }
+        RenderCommand::SetIndexBuffer(b, format, off, size) => {
+            pass.set_index_buffer(buffer_part(b, *off, *size), *format)
+        }
+        RenderCommand::Draw(v, i) => pass.draw(v.clone(), i.clone()),
+        RenderCommand::DrawIndexed(ix, base, i) => pass.draw_indexed(ix.clone(), *base, i.clone()),
+        RenderCommand::SetViewport([x, y, w, h, near, far]) => {
+            pass.set_viewport(*x, *y, *w, *h, *near, *far)
+        }
+        RenderCommand::SetScissorRect(x, y, w, h) => pass.set_scissor_rect(*x, *y, *w, *h),
+        RenderCommand::SetStencilReference(reference) => pass.set_stencil_reference(*reference),
+        RenderCommand::SetBlendConstant(colour) => pass.set_blend_constant(*colour),
+        RenderCommand::BeginOcclusionQuery(index) => pass.begin_occlusion_query(*index),
+        RenderCommand::EndOcclusionQuery => pass.end_occlusion_query(),
+    }
+}
+
+enum ComputeCommand {
+    SetPipeline(ComputePipeline),
+    SetBindGroup(u32, BindGroup, Vec<u32>),
+    Dispatch(u32, u32, u32),
+}
+
+/// View, load, store, and the resolve target if any.
+type ColorRecording = (
+    wgpu::TextureView,
+    wgpu::LoadOp<wgpu::Color>,
+    wgpu::StoreOp,
+    Option<wgpu::TextureView>,
+);
+
+/// View, depth load and store, and the stencil's if the pass says them.
+type DepthRecording = (
+    wgpu::TextureView,
+    wgpu::LoadOp<f32>,
+    wgpu::StoreOp,
+    Option<(wgpu::LoadOp<u32>, wgpu::StoreOp)>,
+    // `depthReadOnly`, `stencilReadOnly`.
+    (bool, bool),
+);
+
+enum RenderCommand {
+    SetPipeline(wgpu::RenderPipeline),
+    SetBindGroup(u32, BindGroup, Vec<u32>),
+    SetVertexBuffer(u32, Buffer, u64, u64),
+    SetIndexBuffer(Buffer, wgpu::IndexFormat, u64, u64),
+    Draw(std::ops::Range<u32>, std::ops::Range<u32>),
+    DrawIndexed(std::ops::Range<u32>, i32, std::ops::Range<u32>),
+    SetViewport([f32; 6]),
+    SetScissorRect(u32, u32, u32, u32),
+    SetStencilReference(u32),
+    SetBlendConstant(wgpu::Color),
+    BeginOcclusionQuery(u32),
+    EndOcclusionQuery,
+}
+
+/// A part of a buffer: `size == 0` means to its end, as the binding's
+/// FFI does.
+fn buffer_part(buffer: &Buffer, offset: u64, size: u64) -> wgpu::BufferSlice<'_> {
+    if size == 0 {
+        buffer.slice(offset..)
+    } else {
+        buffer.slice(offset..offset + size)
+    }
+}
+
+/// Calls into bgpu behind a panic guard. bgpu reports an error that no
+/// error scope catches with a panic, and it checks some misuse with
+/// `assert!`. Unwinding out of an `extern "C"` function aborts the
+/// process, so each entry point that reaches bgpu runs here instead: the
+/// panic's message is printed (by the panic hook) and the call returns
+/// `fallback`, which is `0`, the invalid handle, for the calls that create.
+fn guarded<R>(fallback: R, f: impl FnOnce() -> R) -> R {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+/// Creates a pipeline for `create*PipelineAsync`, on the worker. As the
+/// spec says, a validation or internal error rejects the promise (a
+/// `GPUPipelineError`) and does not reach the program's error scopes: the
+/// work runs inside scopes of its own, and the first error is the reason.
+fn create_or_reason<P>(device: &Device, create: impl FnOnce() -> P) -> Result<P, String> {
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let made = guarded(None, || Some(create()));
+    // Innermost first: popping an outer scope drops the ones inside it.
+    let internal = pollster::block_on(internal.pop());
+    let validation = pollster::block_on(validation.pop());
+    match (validation, internal) {
+        (Some(e), _) => Err(format!("GPUPipelineError (validation): {e}")),
+        (None, Some(e)) => Err(format!("GPUPipelineError (internal): {e}")),
+        (None, None) => made.ok_or_else(|| "GPUPipelineError: pipeline creation failed".into()),
+    }
+}
+
+
 pub struct WGPUCommandBuffer(pub Mutex<Option<CommandBuffer>>);
-pub struct WGPUTexture(pub wgpu::Texture);
+/// A texture and its device, to report errors in calls that name only
+/// the texture (`createView`).
+pub struct WGPUTexture(pub wgpu::Texture, pub Device);
 pub struct WGPUTextureView(pub wgpu::TextureView);
 pub struct WGPUSampler(pub wgpu::Sampler);
 pub struct WGPUQuerySet(pub wgpu::QuerySet);
@@ -171,6 +386,7 @@ pub extern "C" fn js_webgpu_request_adapter(surface_handle: Handle) -> *mut Prom
                 force_fallback_adapter: false,
                 compatible_surface: None,
             }))
+            .ok()
         } else {
             with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
                 pollster::block_on(instance().request_adapter(&wgpu::RequestAdapterOptions {
@@ -178,6 +394,7 @@ pub extern "C" fn js_webgpu_request_adapter(surface_handle: Handle) -> *mut Prom
                     force_fallback_adapter: false,
                     compatible_surface: Some(&s.surface),
                 }))
+                .ok()
             })
             .flatten()
         };
@@ -192,33 +409,91 @@ pub extern "C" fn js_webgpu_request_adapter(surface_handle: Handle) -> *mut Prom
     raw
 }
 
-/// `adapter.requestDevice() -> Promise<GPUDevice>` — requests a device
-/// from the adapter using default limits + features. Resolves with an
+/// `adapter.requestDevice(descriptor?) -> Promise<GPUDevice>` — requests
+/// a device from the adapter with default limits and the descriptor's
+/// `requiredFeatures`. A feature the adapter lacks, or a name that is no
+/// feature, rejects with a TypeError, as the spec says. Resolves with an
 /// object `{ device, queue }` (numeric handles); the TS-side wrapper
 /// destructures it onto the `GPUDevice.queue` property in one step,
 /// which matches how browsers expose them (a `GPUDevice` always has
 /// the same `queue` for its lifetime).
 #[no_mangle]
-pub extern "C" fn js_webgpu_adapter_request_device(adapter_handle: Handle) -> *mut Promise {
+pub unsafe extern "C" fn js_webgpu_adapter_request_device(
+    adapter_handle: Handle,
+    descriptor_ptr: *const StringHeader,
+) -> *mut Promise {
     let promise = JsPromise::new();
     let raw = promise.as_raw();
 
+    #[derive(Deserialize, Default)]
+    struct DeviceDescriptor {
+        #[serde(rename = "requiredFeatures", default)]
+        required_features: Vec<String>,
+    }
+    let desc: DeviceDescriptor = match read_str(descriptor_ptr) {
+        Some(json) if !json.is_empty() && json != "undefined" && json != "null" => {
+            match serde_json::from_str(&json) {
+                Ok(d) => d,
+                Err(e) => {
+                    promise.reject_string(&format!("TypeError: requestDevice: {e}"));
+                    return raw;
+                }
+            }
+        }
+        _ => DeviceDescriptor::default(),
+    };
+    let mut required_features = wgpu::Features::empty();
+    for name in &desc.required_features {
+        let Some(feature) = parse_feature(name) else {
+            promise.reject_string(&format!("TypeError: requestDevice: \"{name}\" is not a feature"));
+            return raw;
+        };
+        required_features |= feature;
+    }
+    let missing = with_handle::<WGPUAdapter, _, _>(adapter_handle, |a| {
+        required_features - a.0.features()
+    });
+    if let Some(missing) = missing {
+        if !missing.is_empty() {
+            let names: Vec<&str> = desc
+                .required_features
+                .iter()
+                .filter(|n| parse_feature(n).is_some_and(|f| missing.contains(f)))
+                .map(String::as_str)
+                .collect();
+            promise.reject_string(&format!(
+                "TypeError: requestDevice: the adapter does not have {}",
+                names.join(", ")
+            ));
+            return raw;
+        }
+    }
+
     spawn_blocking(move || {
         let outcome = with_handle::<WGPUAdapter, _, _>(adapter_handle, |a| {
-            pollster::block_on(a.0.request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("perry-webgpu-device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults(),
-                    memory_hints: wgpu::MemoryHints::default(),
-                },
-                None,
-            ))
+            pollster::block_on(a.0.request_device(&wgpu::DeviceDescriptor {
+                label: Some("perry-webgpu-device"),
+                required_features,
+                required_limits: wgpu::Limits::downlevel_defaults(),
+                experimental_features: wgpu::ExperimentalFeatures::default(),
+                memory_hints: wgpu::MemoryHints::default(),
+            }))
         });
 
         match outcome {
             Some(Ok((device, queue))) => {
-                let dev_h = register_handle(WGPUDevice(device));
+                // An error no scope catches is reported as a browser does,
+                // on the console, and the program goes on. Without a
+                // handler bgpu ends the process.
+                device.on_uncaptured_error(std::sync::Arc::new(|error: wgpu::Error| {
+                    eprintln!("webgpu uncaptured error: {error}");
+                }));
+                // WebGPU's rules in full, including the ones bgpu's own
+                // renderer skips for speed (a texture drawn to and bound
+                // in one pass): each is a validation error, and a command
+                // buffer with one is refused at submit (engine #482).
+                device.set_validation(wgpu::Validation::Full);
+                let dev_h = register_handle(WGPUDevice(device, Mutex::new(Vec::new())));
                 let q_h = register_handle(WGPUQueue {
                     queue,
                     device_handle: dev_h,
@@ -304,21 +579,27 @@ pub unsafe extern "C" fn js_webgpu_device_create_buffer(
         Err(_) => return 0,
     };
 
-    with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+    with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
         let buffer = d.0.create_buffer(&wgpu::BufferDescriptor {
             label: desc.label.as_deref(),
             size: desc.size,
             usage: wgpu::BufferUsages::from_bits_truncate(desc.usage),
             mapped_at_creation: desc.mapped_at_creation,
         });
-        register_handle(WGPUBuffer(buffer))
-    })
+        register_handle(WGPUBuffer(buffer, device_handle))
+    }))
     .unwrap_or(0)
 }
 
-/// `buffer.destroy()` — releases the buffer. Idempotent.
+/// `buffer.destroy()` — bgpu's destroy first, so a command buffer
+/// recorded with the buffer before it is refused at submit, and its
+/// memory goes once the work before it is done (`Validation::Full`, which
+/// every device here has). Then the handle is freed: perry has no GC to
+/// free it later. A later use of the handle is a validation error.
+/// Idempotent.
 #[no_mangle]
 pub extern "C" fn js_webgpu_buffer_destroy(buffer_handle: Handle) {
+    let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| guarded((), || b.0.destroy()));
     let _ = take_handle::<WGPUBuffer>(buffer_handle);
     drop_handle(buffer_handle);
 }
@@ -353,48 +634,48 @@ pub extern "C" fn js_webgpu_buffer_map_async(
         let off = offset.max(0.0) as u64;
         let sz = size.max(0.0) as u64;
 
-        // The mapAsync callback fires when device.poll progresses the
-        // queue past the mapping. We park on a `parking_lot::Mutex`
-        // sentinel rather than a tokio channel — wgpu's callback isn't
-        // async-aware and we're already inside spawn_blocking.
+        // bgpu calls the mapping back from the first device poll after
+        // the GPU is done with the buffer. We park on a
+        // `parking_lot::Mutex` sentinel and poll the buffer's device
+        // until it fires.
         let result_slot: std::sync::Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
             std::sync::Arc::new(Mutex::new(None));
         let r2 = result_slot.clone();
 
         // Scope `with_handle` so we drop the borrow before `poll`.
-        let ok = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
-            let slice = if sz == 0 {
-                b.0.slice(off..)
-            } else {
-                b.0.slice(off..off + sz)
-            };
-            slice.map_async(map_mode, move |r| {
-                *r2.lock() = Some(r);
-            });
-            true
+        let device_handle = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
+            guarded(false, || {
+                buffer_part(&b.0, off, sz).map_async(map_mode, move |r| {
+                    *r2.lock() = Some(r);
+                });
+                true
+            })
+            .then_some(b.1)
         })
-        .unwrap_or(false);
+        .flatten();
 
-        if !ok {
+        let Some(device_handle) = device_handle else {
             promise.reject_string("webgpu mapAsync: invalid buffer handle");
             return;
-        }
+        };
 
-        // Spin-poll the device until the callback fires. We don't have
-        // a direct handle on the device here, so the user must call
-        // `device.poll()` (or equivalently, `queue.submit([])` followed
-        // by `queue.onSubmittedWorkDone()`) before awaiting this
-        // promise — which is also the browser pattern. We add a hard
-        // ceiling so a buggy caller can't hang the worker forever.
+        // Poll the device until the callback fires, as the browser's
+        // event loop does, with a hard ceiling so a buffer the GPU
+        // never finishes with can't hang the worker forever.
         let mut spins = 0u32;
         loop {
             if result_slot.lock().is_some() {
                 break;
             }
+            let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+                guarded((), || {
+                    let _ = d.0.poll(wgpu::PollType::Poll);
+                })
+            });
             spins += 1;
             if spins > 10_000 {
                 promise.reject_string(
-                    "webgpu mapAsync: timed out waiting for callback (did you forget to poll the device?)",
+                    "webgpu mapAsync: timed out waiting for the GPU to finish with the buffer",
                 );
                 return;
             }
@@ -428,13 +709,9 @@ pub extern "C" fn js_webgpu_buffer_get_mapped_range(
     let sz = size.max(0.0) as u64;
 
     let bytes = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
-        let slice = if sz == 0 {
-            b.0.slice(off..)
-        } else {
-            b.0.slice(off..off + sz)
-        };
-        slice.get_mapped_range().to_vec()
-    });
+        guarded(None, || Some(buffer_part(&b.0, off, sz).get_mapped_range().to_vec()))
+    })
+    .flatten();
 
     let value = match bytes {
         Some(v) => alloc_buffer_value(&v),
@@ -442,7 +719,7 @@ pub extern "C" fn js_webgpu_buffer_get_mapped_range(
     };
     // A `jsvalue` return travels as a C `double` (perry reads it from the
     // float register), while perry-ffi's `JsValue` is a `u64`: hand back
-    // its bits as an `f64`.
+    // its bits as an `f64` (PerryTS/perry#16895).
     f64::from_bits(value.bits())
 }
 
@@ -480,13 +757,13 @@ pub unsafe extern "C" fn js_webgpu_device_create_shader_module(
         return 0;
     };
 
-    with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+    with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
         let module = d.0.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
             source: wgpu::ShaderSource::Wgsl(code.into()),
         });
         register_handle(WGPUShaderModule(module))
-    })
+    }))
     .unwrap_or(0)
 }
 
@@ -548,7 +825,7 @@ struct BglTexture {
 struct BglStorageTexture {
     #[serde(default)]
     access: Option<String>,
-    format: String,
+    format: Format,
     #[serde(rename = "viewDimension", default)]
     view_dimension: Option<String>,
 }
@@ -581,10 +858,13 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group_layout(
     };
     let desc: BglDescriptor = match serde_json::from_str(&json) {
         Ok(d) => d,
-        Err(_) => return 0,
+        Err(e) => {
+            report_on(device_handle, format!("createBindGroupLayout: {e}"));
+            return 0;
+        }
     };
 
-    with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+    with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
         let entries: Vec<wgpu::BindGroupLayoutEntry> = desc
             .entries
             .iter()
@@ -624,7 +904,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group_layout(
                             "read-write" => wgpu::StorageTextureAccess::ReadWrite,
                             _ => wgpu::StorageTextureAccess::WriteOnly,
                         },
-                        format: parse_texture_format(&st.format),
+                        format: st.format.0,
                         view_dimension: parse_view_dimension(st.view_dimension.as_deref()),
                     }
                 } else {
@@ -652,7 +932,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group_layout(
             entries: &entries,
         });
         register_handle(WGPUBindGroupLayout(layout))
-    })
+    }))
     .unwrap_or(0)
 }
 
@@ -667,13 +947,30 @@ fn parse_view_dimension(s: Option<&str>) -> wgpu::TextureViewDimension {
     }
 }
 
-/// Map a WebGPU spec format string to a `wgpu::TextureFormat`. Covers
-/// the formats most pipelines use; everything else returns
-/// `Rgba8Unorm` as a safe fallback. v0.2 will harden this with a
-/// Result-returning variant that surfaces the unknown name.
-fn parse_texture_format(s: &str) -> wgpu::TextureFormat {
+/// A `GPUFeatureName` as bgpu's feature. `None` for any other name.
+fn parse_feature(name: &str) -> Option<wgpu::Features> {
+    Some(match name {
+        "depth-clip-control" => wgpu::Features::DEPTH_CLIP_CONTROL,
+        "depth32float-stencil8" => wgpu::Features::DEPTH32FLOAT_STENCIL8,
+        "texture-compression-bc" => wgpu::Features::TEXTURE_COMPRESSION_BC,
+        "texture-compression-etc2" => wgpu::Features::TEXTURE_COMPRESSION_ETC2,
+        "texture-compression-astc" => wgpu::Features::TEXTURE_COMPRESSION_ASTC,
+        "timestamp-query" => wgpu::Features::TIMESTAMP_QUERY,
+        "indirect-first-instance" => wgpu::Features::INDIRECT_FIRST_INSTANCE,
+        "shader-f16" => wgpu::Features::SHADER_F16,
+        "rg11b10ufloat-renderable" => wgpu::Features::RG11B10UFLOAT_RENDERABLE,
+        "bgra8unorm-storage" => wgpu::Features::BGRA8UNORM_STORAGE,
+        "float32-filterable" => wgpu::Features::FLOAT32_FILTERABLE,
+        "dual-source-blending" => wgpu::Features::DUAL_SOURCE_BLENDING,
+        _ => return None,
+    })
+}
+
+/// A WebGPU format name as a `wgpu::TextureFormat`: every format the
+/// spec has. `None` for any other name.
+fn parse_texture_format(s: &str) -> Option<wgpu::TextureFormat> {
     use wgpu::TextureFormat::*;
-    match s {
+    Some(match s {
         "r8unorm" => R8Unorm,
         "r8snorm" => R8Snorm,
         "r8uint" => R8Uint,
@@ -698,7 +995,10 @@ fn parse_texture_format(s: &str) -> wgpu::TextureFormat {
         "rgba8sint" => Rgba8Sint,
         "bgra8unorm" => Bgra8Unorm,
         "bgra8unorm-srgb" => Bgra8UnormSrgb,
+        "rgb9e5ufloat" => Rgb9e5Ufloat,
+        "rgb10a2uint" => Rgb10a2Uint,
         "rgb10a2unorm" => Rgb10a2Unorm,
+        "rg11b10ufloat" => Rg11b10Ufloat,
         "rg32uint" => Rg32Uint,
         "rg32sint" => Rg32Sint,
         "rg32float" => Rg32Float,
@@ -708,12 +1008,131 @@ fn parse_texture_format(s: &str) -> wgpu::TextureFormat {
         "rgba32uint" => Rgba32Uint,
         "rgba32sint" => Rgba32Sint,
         "rgba32float" => Rgba32Float,
+        "stencil8" => Stencil8,
         "depth16unorm" => Depth16Unorm,
         "depth24plus" => Depth24Plus,
         "depth24plus-stencil8" => Depth24PlusStencil8,
         "depth32float" => Depth32Float,
-        _ => Rgba8Unorm,
+        "depth32float-stencil8" => Depth32FloatStencil8,
+        "bc1-rgba-unorm" => Bc1RgbaUnorm,
+        "bc1-rgba-unorm-srgb" => Bc1RgbaUnormSrgb,
+        "bc2-rgba-unorm" => Bc2RgbaUnorm,
+        "bc2-rgba-unorm-srgb" => Bc2RgbaUnormSrgb,
+        "bc3-rgba-unorm" => Bc3RgbaUnorm,
+        "bc3-rgba-unorm-srgb" => Bc3RgbaUnormSrgb,
+        "bc4-r-unorm" => Bc4RUnorm,
+        "bc4-r-snorm" => Bc4RSnorm,
+        "bc5-rg-unorm" => Bc5RgUnorm,
+        "bc5-rg-snorm" => Bc5RgSnorm,
+        "bc6h-rgb-ufloat" => Bc6hRgbUfloat,
+        "bc6h-rgb-float" => Bc6hRgbFloat,
+        "bc7-rgba-unorm" => Bc7RgbaUnorm,
+        "bc7-rgba-unorm-srgb" => Bc7RgbaUnormSrgb,
+        "etc2-rgb8unorm" => Etc2Rgb8Unorm,
+        "etc2-rgb8unorm-srgb" => Etc2Rgb8UnormSrgb,
+        "etc2-rgb8a1unorm" => Etc2Rgb8A1Unorm,
+        "etc2-rgb8a1unorm-srgb" => Etc2Rgb8A1UnormSrgb,
+        "etc2-rgba8unorm" => Etc2Rgba8Unorm,
+        "etc2-rgba8unorm-srgb" => Etc2Rgba8UnormSrgb,
+        "eac-r11unorm" => EacR11Unorm,
+        "eac-r11snorm" => EacR11Snorm,
+        "eac-rg11unorm" => EacRg11Unorm,
+        "eac-rg11snorm" => EacRg11Snorm,
+        _ => return parse_astc_format(s),
+    })
+}
+
+/// `astc-<w>x<h>-unorm` and `astc-<w>x<h>-unorm-srgb`.
+fn parse_astc_format(s: &str) -> Option<wgpu::TextureFormat> {
+    use wgpu::AstcBlock::*;
+    let rest = s.strip_prefix("astc-")?;
+    let (block, channel) = match rest.strip_suffix("-unorm-srgb") {
+        Some(block) => (block, wgpu::AstcChannel::UnormSrgb),
+        None => (rest.strip_suffix("-unorm")?, wgpu::AstcChannel::Unorm),
+    };
+    let block = match block {
+        "4x4" => B4x4,
+        "5x4" => B5x4,
+        "5x5" => B5x5,
+        "6x5" => B6x5,
+        "6x6" => B6x6,
+        "8x5" => B8x5,
+        "8x6" => B8x6,
+        "8x8" => B8x8,
+        "10x5" => B10x5,
+        "10x6" => B10x6,
+        "10x8" => B10x8,
+        "10x10" => B10x10,
+        "12x10" => B12x10,
+        "12x12" => B12x12,
+        _ => return None,
+    };
+    Some(wgpu::TextureFormat::Astc { block, channel })
+}
+
+/// A texture format in a descriptor. Read with the descriptor, so a name
+/// that is no WebGPU format makes the descriptor unreadable, and the call
+/// reports it as a validation error.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Format(wgpu::TextureFormat);
+
+impl<'de> Deserialize<'de> for Format {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(d)?;
+        parse_texture_format(&name)
+            .map(Format)
+            .ok_or_else(|| serde::de::Error::custom(format!("\"{name}\" is not a texture format")))
     }
+}
+
+/// The kinds of object a command names by handle.
+#[derive(Clone, Copy)]
+enum Kind {
+    Buffer,
+    Texture,
+    TextureView,
+    QuerySet,
+}
+
+/// Why a command naming these objects is refused: the first handle that
+/// names no live object of its kind. A destroyed buffer, texture or query
+/// set has left the registry (perry has no GC hook, so `destroy()` is
+/// where the binding frees it), and handles are never reused.
+fn missing(objects: &[(Handle, Kind)]) -> Option<String> {
+    objects.iter().find_map(|&(h, kind)| {
+        let (live, name) = match kind {
+            Kind::Buffer => (with_handle::<WGPUBuffer, _, _>(h, |_| ()).is_some(), "GPUBuffer"),
+            Kind::Texture => (with_handle::<WGPUTexture, _, _>(h, |_| ()).is_some(), "GPUTexture"),
+            Kind::TextureView => {
+                (with_handle::<WGPUTextureView, _, _>(h, |_| ()).is_some(), "GPUTextureView")
+            }
+            Kind::QuerySet => (with_handle::<WGPUQuerySet, _, _>(h, |_| ()).is_some(), "GPUQuerySet"),
+        };
+        (!live).then(|| format!("{h} is no live {name} (destroyed, or never made)"))
+    })
+}
+
+/// A command the binding refuses on an encoder: a validation error, and
+/// the encoder is invalid from here on (or, while a pass holds it, once
+/// the pass ends). An encoder that is not open reports its own state.
+fn refuse_on_encoder(encoder_handle: Handle, call: &str, why: String) {
+    let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
+        let mut slot = ce.0.lock();
+        match &*slot {
+            EncoderSlot::Locked { .. } => ce.invalidate(&mut slot, format!("{call}: {why}")),
+            _ => {
+                if ce.open(&mut slot, call).is_some() {
+                    ce.invalidate(&mut slot, format!("{call}: {why}"));
+                }
+            }
+        }
+    });
+}
+
+/// A validation error on the device behind `device_handle`, for a call
+/// the binding refuses before bgpu sees it.
+fn report_on(device_handle: Handle, why: String) {
+    let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| d.0.report_validation_error(why));
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -763,15 +1182,16 @@ pub unsafe extern "C" fn js_webgpu_device_create_pipeline_layout(
         return 0;
     }
 
-    with_handle::<WGPUDevice, _, _>(device_handle, |d| {
-        let layouts: Vec<&BindGroupLayout> = layout_ptrs.iter().map(|p| &**p).collect();
+    with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
+        let layouts: Vec<Option<&BindGroupLayout>> =
+            layout_ptrs.iter().map(|p| Some(&**p)).collect();
         let pl = d.0.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: desc.label.as_deref(),
             bind_group_layouts: &layouts,
-            push_constant_ranges: &[],
+            immediate_size: 0,
         });
         register_handle(WGPUPipelineLayout(pl))
-    })
+    }))
     .unwrap_or(0)
 }
 
@@ -793,14 +1213,12 @@ struct BindGroupEntry {
     resource: BindGroupResource,
 }
 
-/// Wire format for `GPUBindGroupEntry.resource`. The spec's TS shape
-/// is a *union* without a tag — `GPUBufferBinding` is an object with
-/// a `buffer` field, a `GPUSampler` is a bare number, a
-/// `GPUTextureView` is a bare number too. JSON can't distinguish bare
-/// samplers from bare texture views, so the binding wraps each in a
-/// single-key object on the way across the FFI: `{buffer:n, …}`,
-/// `{sampler:n}`, or `{textureView:n}`. `serde(untagged)` then decides
-/// which variant by which key is present.
+/// Wire format for `GPUBindGroupEntry.resource`. The spec's shape is a
+/// union without a tag: a `GPUBufferBinding` (`{buffer, offset?,
+/// size?}`), or a bare `GPUSampler`, `GPUTextureView` or `GPUBuffer`,
+/// which cross the FFI as bare handles. The handle registry knows which
+/// type a handle is, so a bare handle is resolved by that. The wrapped
+/// forms `{sampler}` and `{textureView}` are accepted too.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum BindGroupResource {
@@ -810,6 +1228,7 @@ enum BindGroupResource {
         #[serde(rename = "textureView")]
         texture_view: i64,
     },
+    Bare(i64),
 }
 
 #[derive(Deserialize)]
@@ -824,10 +1243,11 @@ struct BindGroupBufferBinding {
 }
 
 /// `device.createBindGroup(descriptor) -> GPUBindGroup` — synchronous.
-/// Supports the spec's three resource forms: `GPUBufferBinding`
-/// (`{buffer, offset?, size?}`), `GPUSampler` (`{sampler}`), and
-/// `GPUTextureView` (`{textureView}`). External textures are deferred
-/// until the canvas integration crate exposes them.
+/// Resources: a `GPUBufferBinding`, or a `GPUSampler`, `GPUTextureView`
+/// or `GPUBuffer` (see [`BindGroupResource`]). External textures are
+/// deferred until the canvas integration crate exposes them. A
+/// descriptor that cannot be read, or names no such object, is a
+/// validation error and gives no bind group (`0`).
 ///
 /// # Safety
 ///
@@ -837,12 +1257,18 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group(
     device_handle: Handle,
     descriptor_ptr: *const StringHeader,
 ) -> Handle {
+    let invalid = |why: String| -> Handle {
+        let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+            d.0.report_validation_error(format!("createBindGroup: {why}"))
+        });
+        0
+    };
     let Some(json) = read_str(descriptor_ptr) else {
-        return 0;
+        return invalid("no descriptor".into());
     };
     let desc: BindGroupDescriptor = match serde_json::from_str(&json) {
         Ok(d) => d,
-        Err(_) => return 0,
+        Err(e) => return invalid(format!("the descriptor cannot be read: {e}")),
     };
 
     // Resolve the layout pointer first (lifetime-pinned by registry).
@@ -850,7 +1276,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group(
         &bgl.0 as *const BindGroupLayout
     }) {
         Some(p) => p,
-        None => return 0,
+        None => return invalid("the layout is not a GPUBindGroupLayout".into()),
     };
 
     // Resolve each entry's pointer up front. Pointer-based here
@@ -879,7 +1305,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group(
             BindGroupResource::Buffer(b) => {
                 let bp = with_handle::<WGPUBuffer, _, _>(b.buffer, |bb| &bb.0 as *const Buffer);
                 let Some(bp) = bp else {
-                    return 0;
+                    return invalid(format!("entry {}: not a GPUBuffer", e.binding));
                 };
                 resolved.push(ResolvedEntry::Buffer {
                     binding: e.binding,
@@ -892,7 +1318,9 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group(
                 let sp = with_handle::<WGPUSampler, _, _>(*sampler, |s| {
                     &s.0 as *const wgpu::Sampler
                 });
-                let Some(sp) = sp else { return 0 };
+                let Some(sp) = sp else {
+                    return invalid(format!("entry {}: not a GPUSampler", e.binding));
+                };
                 resolved.push(ResolvedEntry::Sampler {
                     binding: e.binding,
                     sampler_ptr: sp,
@@ -902,16 +1330,40 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group(
                 let vp = with_handle::<WGPUTextureView, _, _>(*texture_view, |v| {
                     &v.0 as *const wgpu::TextureView
                 });
-                let Some(vp) = vp else { return 0 };
+                let Some(vp) = vp else {
+                    return invalid(format!("entry {}: not a GPUTextureView", e.binding));
+                };
                 resolved.push(ResolvedEntry::TextureView {
                     binding: e.binding,
                     view_ptr: vp,
                 });
             }
+            BindGroupResource::Bare(h) => {
+                let binding = e.binding;
+                let entry = if let Some(view_ptr) =
+                    with_handle::<WGPUTextureView, _, _>(*h, |v| &v.0 as *const wgpu::TextureView)
+                {
+                    ResolvedEntry::TextureView { binding, view_ptr }
+                } else if let Some(sampler_ptr) =
+                    with_handle::<WGPUSampler, _, _>(*h, |s| &s.0 as *const wgpu::Sampler)
+                {
+                    ResolvedEntry::Sampler { binding, sampler_ptr }
+                } else if let Some(buffer_ptr) =
+                    with_handle::<WGPUBuffer, _, _>(*h, |b| &b.0 as *const Buffer)
+                {
+                    // A bare GPUBuffer is the whole buffer.
+                    ResolvedEntry::Buffer { binding, buffer_ptr, offset: 0, size: 0 }
+                } else {
+                    return invalid(format!(
+                        "entry {binding}: not a GPUSampler, GPUTextureView or GPUBuffer"
+                    ));
+                };
+                resolved.push(entry);
+            }
         }
     }
 
-    with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+    with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
         let bind_entries: Vec<wgpu::BindGroupEntry> = resolved
             .iter()
             .map(|r| match r {
@@ -947,7 +1399,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group(
             entries: &bind_entries,
         });
         register_handle(WGPUBindGroup(bg))
-    })
+    }))
     .unwrap_or(0)
 }
 
@@ -1016,13 +1468,10 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline(
         None => return 0,
     };
 
-    // wgpu 22 requires a non-optional `entry_point: &str`; the spec
-    // permits omission, but wgpu picks the unique entry by name when
-    // the shader has exactly one. Default to `"main"` (the canonical
-    // WGSL entry name) to mirror that behaviour.
-    let entry_point = desc.compute.entry_point.as_deref().unwrap_or("main");
+    // As the spec: an omitted entry point names the module's only one.
+    let entry_point = desc.compute.entry_point.as_deref();
 
-    with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+    with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
         let pipeline = d.0.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: desc.label.as_deref(),
             layout: layout_ptr.map(|p| unsafe { &*p }),
@@ -1032,7 +1481,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline(
             cache: None,
         });
         register_handle(WGPUComputePipeline(pipeline))
-    })
+    }))
     .unwrap_or(0)
 }
 
@@ -1046,8 +1495,10 @@ pub extern "C" fn js_webgpu_compute_pipeline_get_bind_group_layout(
     index: u32,
 ) -> Handle {
     with_handle::<WGPUComputePipeline, _, _>(pipeline_handle, |p| {
-        let bgl = p.0.get_bind_group_layout(index);
-        register_handle(WGPUBindGroupLayout(bgl))
+        guarded(0, || {
+            let bgl = p.0.get_bind_group_layout(index);
+            register_handle(WGPUBindGroupLayout(bgl))
+        })
     })
     .unwrap_or(0)
 }
@@ -1060,36 +1511,40 @@ pub extern "C" fn js_webgpu_compute_pipeline_get_bind_group_layout(
 /// v0.1 takes no descriptor; the spec's `label` slot is a v0.2 add.
 #[no_mangle]
 pub extern "C" fn js_webgpu_device_create_command_encoder(device_handle: Handle) -> Handle {
-    with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+    with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
         let encoder = d
             .0
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        register_handle(WGPUCommandEncoder(Mutex::new(Some(encoder))))
-    })
+        register_handle(WGPUCommandEncoder(Mutex::new(EncoderSlot::Open(encoder)), d.0.clone()))
+    }))
     .unwrap_or(0)
 }
 
 /// `encoder.beginComputePass() -> GPUComputePassEncoder` — synchronous.
-/// We use `forget_lifetime()` to detach the pass from its parent
-/// encoder's borrow — the registry holds both as 'static-flavoured
-/// owned values, and the user is contractually obligated (per spec) to
-/// `pass.end()` before `encoder.finish()`.
+/// The pass owns the encoder until `pass.end()` gives it back (see
+/// [`WGPUCommandEncoder`]).
 #[no_mangle]
 pub extern "C" fn js_webgpu_command_encoder_begin_compute_pass(
     encoder_handle: Handle,
 ) -> Handle {
     with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else {
+        let Some(encoder) = ce.take_for_pass(&mut slot, "beginComputePass") else {
             return 0;
         };
-        let pass = encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes: None,
-            })
-            .forget_lifetime();
-        register_handle(WGPUComputePass(Mutex::new(Some(pass))))
+        let pass = guarded(None, || {
+            Some(encoder.into_compute_pass(|e| {
+                e.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes: None,
+                })
+            }))
+        });
+        let Some(pass) = pass else {
+            *slot = EncoderSlot::Invalid;
+            return 0;
+        };
+        register_handle(WGPUComputePass(Mutex::new(Some(LivePass { encoder_handle, pass }))))
     })
     .unwrap_or(0)
 }
@@ -1108,34 +1563,60 @@ pub extern "C" fn js_webgpu_command_encoder_copy_buffer_to_buffer(
 ) {
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else { return };
-        // Resolve both buffers; we deliberately don't bail silently if
-        // either is unknown — wgpu will surface a validation error via
-        // the device's error scope, which is the spec-correct path.
+        if ce.open(&mut slot, "copyBufferToBuffer").is_none() {
+            return;
+        }
+        if let Some(why) = missing(&[(src, Kind::Buffer), (dst, Kind::Buffer)]) {
+            ce.invalidate(&mut slot, format!("copyBufferToBuffer: {why}"));
+            return;
+        }
+        let Some(encoder) = ce.open(&mut slot, "copyBufferToBuffer") else { return };
         let _ = with_handle::<WGPUBuffer, _, _>(src, |sb| {
             let _ = with_handle::<WGPUBuffer, _, _>(dst, |db| {
-                encoder.copy_buffer_to_buffer(
-                    &sb.0,
-                    src_offset.max(0.0) as u64,
-                    &db.0,
-                    dst_offset.max(0.0) as u64,
-                    size.max(0.0) as u64,
-                );
+                guarded((), || {
+                    encoder.copy_buffer_to_buffer(
+                        &sb.0,
+                        src_offset.max(0.0) as u64,
+                        &db.0,
+                        dst_offset.max(0.0) as u64,
+                        size.max(0.0) as u64,
+                    );
+                });
             });
         });
     });
 }
 
 /// `encoder.finish() -> GPUCommandBuffer` — synchronous. Consumes the
-/// encoder; subsequent calls on the encoder handle are no-ops.
+/// encoder; a later call on it is a validation error. An invalid or
+/// locked encoder finishes into no command buffer (`0`), with a
+/// validation error.
 #[no_mangle]
 pub extern "C" fn js_webgpu_command_encoder_finish(encoder_handle: Handle) -> Handle {
     with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
-        let encoder = match ce.0.lock().take() {
-            Some(e) => e,
-            None => return 0,
+        let mut slot = ce.0.lock();
+        let encoder = match std::mem::replace(&mut *slot, EncoderSlot::Finished) {
+            EncoderSlot::Open(e) => e,
+            EncoderSlot::Locked { .. } => {
+                *slot = EncoderSlot::Locked { misused: true };
+                ce.1.report_validation_error(
+                    "finish: the command encoder is locked while a pass is open",
+                );
+                return 0;
+            }
+            EncoderSlot::Invalid => {
+                ce.1.report_validation_error("finish: the command encoder is invalid");
+                return 0;
+            }
+            EncoderSlot::Finished => {
+                ce.1.report_validation_error("finish: the command encoder has finished");
+                return 0;
+            }
         };
-        let cb = encoder.finish();
+        drop(slot);
+        let Some(cb) = guarded(None, || Some(encoder.finish())) else {
+            return 0;
+        };
         register_handle(WGPUCommandBuffer(Mutex::new(Some(cb))))
     })
     .unwrap_or(0)
@@ -1151,7 +1632,7 @@ pub extern "C" fn js_webgpu_compute_pass_set_pipeline(
         let mut slot = cp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let _ = with_handle::<WGPUComputePipeline, _, _>(pipeline_handle, |p| {
-            pass.set_pipeline(&p.0);
+            pass.record(ComputeCommand::SetPipeline(p.0.clone()));
         });
     });
 }
@@ -1169,7 +1650,7 @@ pub extern "C" fn js_webgpu_compute_pass_set_bind_group(
         let mut slot = cp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let _ = with_handle::<WGPUBindGroup, _, _>(bind_group_handle, |bg| {
-            pass.set_bind_group(index, &bg.0, &[]);
+            pass.record(ComputeCommand::SetBindGroup(index, bg.0.clone(), Vec::new()));
         });
     });
 }
@@ -1187,16 +1668,22 @@ pub extern "C" fn js_webgpu_compute_pass_dispatch_workgroups(
     let _ = with_handle::<WGPUComputePass, _, _>(pass_handle, |cp| {
         let mut slot = cp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.dispatch_workgroups(x.max(1), y.max(1), z.max(1));
+        pass.record(ComputeCommand::Dispatch(x.max(1), y.max(1), z.max(1)));
     });
 }
 
-/// `pass.end()` — synchronous. After `end()` the pass handle is
-/// effectively dead; subsequent set/dispatch calls are no-ops.
+/// `pass.end()` — synchronous. Ends the bgpu pass and gives the encoder
+/// back. After `end()` the pass handle is dead.
 #[no_mangle]
 pub extern "C" fn js_webgpu_compute_pass_end(pass_handle: Handle) {
-    let _ = take_handle::<WGPUComputePass>(pass_handle);
+    let live = take_handle::<WGPUComputePass>(pass_handle).and_then(|p| p.0.into_inner());
     drop_handle(pass_handle);
+    let Some(live) = live else { return };
+    let LivePass { encoder_handle, pass } = live;
+    let encoder = guarded(None, || Some(pass.end()));
+    let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
+        ce.give_back(&mut ce.0.lock(), encoder);
+    });
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -1237,7 +1724,9 @@ pub unsafe extern "C" fn js_webgpu_queue_submit(
     }
 
     let _ = with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
-        q.queue.submit(buffers);
+        guarded((), || {
+            q.queue.submit(buffers);
+        });
     });
 }
 
@@ -1262,9 +1751,15 @@ pub unsafe extern "C" fn js_webgpu_queue_write_buffer(
             return;
         };
         let _ = with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
+            if let Some(why) = missing(&[(buffer_handle, Kind::Buffer)]) {
+                report_on(q.device_handle, format!("writeBuffer: {why}"));
+                return;
+            }
             let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
-                q.queue
-                    .write_buffer(&b.0, buffer_offset.max(0.0) as u64, bytes);
+                guarded((), || {
+                    q.queue
+                        .write_buffer(&b.0, buffer_offset.max(0.0) as u64, bytes)
+                });
             });
         });
     });
@@ -1288,8 +1783,10 @@ pub extern "C" fn js_webgpu_queue_on_submitted_work_done(queue_handle: Handle) -
         let done: std::sync::Arc<Mutex<bool>> = std::sync::Arc::new(Mutex::new(false));
         let done2 = done.clone();
         let device_handle = match with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
-            q.queue.on_submitted_work_done(move || {
-                *done2.lock() = true;
+            guarded((), || {
+                q.queue.on_submitted_work_done(move || {
+                    *done2.lock() = true;
+                })
             });
             q.device_handle
         }) {
@@ -1309,7 +1806,9 @@ pub extern "C" fn js_webgpu_queue_on_submitted_work_done(queue_handle: Handle) -
                 break;
             }
             let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
-                d.0.poll(wgpu::Maintain::Poll);
+                guarded((), || {
+                    let _ = d.0.poll(wgpu::PollType::Poll);
+                })
             });
             spins += 1;
             if spins > 10_000 {
@@ -1333,7 +1832,9 @@ pub extern "C" fn js_webgpu_queue_on_submitted_work_done(queue_handle: Handle) -
 #[no_mangle]
 pub extern "C" fn js_webgpu_device_poll(device_handle: Handle) {
     let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
-        d.0.poll(wgpu::Maintain::Wait);
+        guarded((), || {
+            let _ = d.0.poll(wgpu::PollType::wait_indefinitely());
+        })
     });
 }
 
@@ -1365,7 +1866,9 @@ pub unsafe extern "C" fn js_webgpu_device_push_error_scope(
 ) {
     let filter = read_str(filter_ptr).unwrap_or_else(|| "validation".to_string());
     let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
-        d.0.push_error_scope(parse_error_filter(&filter));
+        if let Some(scope) = guarded(None, || Some(d.0.push_error_scope(parse_error_filter(&filter)))) {
+            d.1.lock().push(scope);
+        }
     });
 }
 
@@ -1374,20 +1877,24 @@ pub unsafe extern "C" fn js_webgpu_device_push_error_scope(
 /// error, or the empty string when the scope captured nothing (which
 /// the call site can map to `null`, matching the spec).
 ///
-/// `wgpu::Device::pop_error_scope()` returns a future; we bridge it
-/// through `spawn_blocking` + `block_on` like every other async path
-/// in this crate.
+/// bgpu's scopes belong to the thread that pushed them, and its `pop`
+/// is ready at once, so the scope is popped here on the JS thread and
+/// the promise settles from it. Popping with no scope pushed rejects, as
+/// the spec's `OperationError`.
 #[no_mangle]
 pub extern "C" fn js_webgpu_device_pop_error_scope(device_handle: Handle) -> *mut Promise {
     let promise = JsPromise::new();
     let raw = promise.as_raw();
-    spawn_blocking(move || {
-        let outcome: Option<Option<wgpu::Error>> = with_handle::<WGPUDevice, _, _>(
-            device_handle,
-            |d| {
-                tokio::runtime::Handle::current().block_on(async { d.0.pop_error_scope().await })
-            },
-        );
+    {
+        let outcome: Option<Option<wgpu::Error>> =
+            match with_handle::<WGPUDevice, _, _>(device_handle, |d| d.1.lock().pop()) {
+                Some(Some(scope)) => Some(guarded(None, || pollster::block_on(scope.pop()))),
+                Some(None) => {
+                    promise.reject_string("webgpu popErrorScope: no error scope pushed");
+                    return raw;
+                }
+                None => None,
+            };
         match outcome {
             Some(Some(err)) => {
                 // Wrap the error into a `{type, message}` JSON blob —
@@ -1409,7 +1916,7 @@ pub extern "C" fn js_webgpu_device_pop_error_scope(device_handle: Handle) -> *mu
             Some(None) => promise.resolve_with(|| alloc_str_value("")),
             None => promise.reject_string("webgpu popErrorScope: invalid device handle"),
         }
-    });
+    }
     raw
 }
 
@@ -1440,10 +1947,10 @@ struct TextureDescriptor {
     sample_count: u32,
     #[serde(default)]
     dimension: Option<String>,
-    format: String,
+    format: Format,
     usage: u32,
     #[serde(rename = "viewFormats", default)]
-    view_formats: Vec<String>,
+    view_formats: Vec<Format>,
 }
 
 fn parse_texture_dimension(s: Option<&str>) -> wgpu::TextureDimension {
@@ -1469,14 +1976,17 @@ pub unsafe extern "C" fn js_webgpu_device_create_texture(
     };
     let desc: TextureDescriptor = match serde_json::from_str(&json) {
         Ok(d) => d,
-        Err(_) => return 0,
+        Err(e) => {
+            report_on(device_handle, format!("createTexture: {e}"));
+            return 0;
+        }
     };
 
-    with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+    with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
         let view_formats: Vec<wgpu::TextureFormat> = desc
             .view_formats
             .iter()
-            .map(|s| parse_texture_format(s))
+            .map(|f| f.0)
             .collect();
         let texture = d.0.create_texture(&wgpu::TextureDescriptor {
             label: desc.label.as_deref(),
@@ -1488,12 +1998,12 @@ pub unsafe extern "C" fn js_webgpu_device_create_texture(
             mip_level_count: desc.mip_level_count.max(1),
             sample_count: desc.sample_count.max(1),
             dimension: parse_texture_dimension(desc.dimension.as_deref()),
-            format: parse_texture_format(&desc.format),
+            format: desc.format.0,
             usage: wgpu::TextureUsages::from_bits_truncate(desc.usage),
             view_formats: &view_formats,
         });
-        register_handle(WGPUTexture(texture))
-    })
+        register_handle(WGPUTexture(texture, d.0.clone()))
+    }))
     .unwrap_or(0)
 }
 
@@ -1502,7 +2012,7 @@ struct TextureViewDescriptor {
     #[serde(default)]
     label: Option<String>,
     #[serde(default)]
-    format: Option<String>,
+    format: Option<Format>,
     #[serde(rename = "dimension", default)]
     dimension: Option<String>,
     #[serde(rename = "aspect", default)]
@@ -1537,20 +2047,37 @@ pub unsafe extern "C" fn js_webgpu_texture_create_view(
     texture_handle: Handle,
     descriptor_ptr: *const StringHeader,
 ) -> Handle {
-    let parsed: TextureViewDescriptor = match read_str(descriptor_ptr) {
-        Some(json) if !json.is_empty() => serde_json::from_str(&json).unwrap_or_default(),
-        _ => TextureViewDescriptor::default(),
+    let parsed: Result<TextureViewDescriptor, String> = match read_str(descriptor_ptr) {
+        Some(json) if !json.is_empty() && json != "undefined" && json != "null" => {
+            serde_json::from_str(&json).map_err(|e| format!("createView: {e}"))
+        }
+        _ => Ok(TextureViewDescriptor::default()),
+    };
+    let parsed = match parsed {
+        Ok(p) => p,
+        Err(why) => {
+            // A descriptor that cannot be read gives no view: a validation
+            // error on the texture's device.
+            let reported = with_handle::<WGPUTexture, _, _>(texture_handle, |t| {
+                t.1.report_validation_error(why.clone())
+            });
+            if reported.is_none() {
+                eprintln!("webgpu: {why}");
+            }
+            return 0;
+        }
     };
 
     // Build + register a view from whichever texture the handle names.
     let make = |tex: &wgpu::Texture| -> Handle {
-        let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        let view = guarded(None, || Some(tex.create_view(&wgpu::TextureViewDescriptor {
             label: parsed.label.as_deref(),
-            format: parsed.format.as_deref().map(parse_texture_format),
+            format: parsed.format.map(|f| f.0),
             dimension: parsed
                 .dimension
                 .as_deref()
                 .map(|s| parse_view_dimension(Some(s))),
+            usage: None,
             aspect: parse_texture_aspect(parsed.aspect.as_deref()),
             base_mip_level: parsed.base_mip_level,
             mip_level_count: if parsed.mip_level_count == 0 {
@@ -1564,7 +2091,8 @@ pub unsafe extern "C" fn js_webgpu_texture_create_view(
             } else {
                 Some(parsed.array_layer_count)
             },
-        });
+        })));
+        let Some(view) = view else { return 0 };
         register_handle(WGPUTextureView(view))
     };
 
@@ -1585,9 +2113,11 @@ pub unsafe extern "C" fn js_webgpu_texture_create_view(
     .unwrap_or(0)
 }
 
-/// `texture.destroy()` — release the GPU memory. Idempotent.
+/// `texture.destroy()` — as `buffer.destroy()`: bgpu's destroy, then the
+/// handle is freed, and a later use is a validation error. Idempotent.
 #[no_mangle]
 pub extern "C" fn js_webgpu_texture_destroy(texture_handle: Handle) {
+    let _ = with_handle::<WGPUTexture, _, _>(texture_handle, |t| guarded((), || t.0.destroy()));
     let _ = take_handle::<WGPUTexture>(texture_handle);
     drop_handle(texture_handle);
 }
@@ -1666,7 +2196,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_sampler(
         _ => SamplerDescriptor::default(),
     };
 
-    with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+    with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
         let sampler = d.0.create_sampler(&wgpu::SamplerDescriptor {
             label: desc.label.as_deref(),
             address_mode_u: parse_address_mode(desc.address_mode_u.as_deref()),
@@ -1674,7 +2204,10 @@ pub unsafe extern "C" fn js_webgpu_device_create_sampler(
             address_mode_w: parse_address_mode(desc.address_mode_w.as_deref()),
             mag_filter: parse_filter_mode(desc.mag_filter.as_deref()),
             min_filter: parse_filter_mode(desc.min_filter.as_deref()),
-            mipmap_filter: parse_filter_mode(desc.mipmap_filter.as_deref()),
+            mipmap_filter: match desc.mipmap_filter.as_deref().unwrap_or("nearest") {
+                "linear" => wgpu::MipmapFilterMode::Linear,
+                _ => wgpu::MipmapFilterMode::Nearest,
+            },
             lod_min_clamp: desc.lod_min_clamp,
             lod_max_clamp: desc.lod_max_clamp,
             compare: desc.compare.as_deref().map(parse_compare_function),
@@ -1682,7 +2215,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_sampler(
             border_color: None,
         });
         register_handle(WGPUSampler(sampler))
-    })
+    }))
     .unwrap_or(0)
 }
 
@@ -1726,6 +2259,8 @@ struct PrimitiveStateDesc {
     front_face: Option<String>,
     #[serde(rename = "cullMode", default)]
     cull_mode: Option<String>,
+    #[serde(rename = "unclippedDepth", default)]
+    unclipped_depth: bool,
 }
 
 #[derive(Deserialize)]
@@ -1742,7 +2277,7 @@ struct StencilFaceStateDesc {
 
 #[derive(Deserialize)]
 struct DepthStencilStateDesc {
-    format: String,
+    format: Format,
     #[serde(rename = "depthWriteEnabled", default)]
     depth_write_enabled: bool,
     #[serde(rename = "depthCompare", default)]
@@ -1797,7 +2332,7 @@ struct BlendStateDesc {
 
 #[derive(Deserialize)]
 struct ColorTargetStateDesc {
-    format: String,
+    format: Format,
     #[serde(default)]
     blend: Option<BlendStateDesc>,
     #[serde(rename = "writeMask", default = "default_write_mask_u32")]
@@ -2013,11 +2548,8 @@ unsafe fn build_render_pipeline(
         })
         .collect();
 
-    let vertex_entry = desc
-        .vertex
-        .entry_point
-        .as_deref()
-        .unwrap_or("vs_main");
+    // As the spec: an omitted entry point names the module's only one.
+    let vertex_entry = desc.vertex.entry_point.as_deref();
 
     let primitive = wgpu::PrimitiveState {
         topology: parse_topology(desc.primitive.topology.as_deref()),
@@ -2028,19 +2560,20 @@ unsafe fn build_render_pipeline(
             .map(parse_index_format),
         front_face: parse_front_face(desc.primitive.front_face.as_deref()),
         cull_mode: parse_cull_mode(desc.primitive.cull_mode.as_deref()),
-        unclipped_depth: false,
+        unclipped_depth: desc.primitive.unclipped_depth,
         polygon_mode: wgpu::PolygonMode::Fill,
         conservative: false,
     };
 
     let depth_stencil = desc.depth_stencil.as_ref().map(|ds| wgpu::DepthStencilState {
-        format: parse_texture_format(&ds.format),
-        depth_write_enabled: ds.depth_write_enabled,
-        depth_compare: ds
-            .depth_compare
-            .as_deref()
-            .map(parse_compare_function)
-            .unwrap_or(wgpu::CompareFunction::Always),
+        format: ds.format.0,
+        depth_write_enabled: Some(ds.depth_write_enabled),
+        depth_compare: Some(
+            ds.depth_compare
+                .as_deref()
+                .map(parse_compare_function)
+                .unwrap_or(wgpu::CompareFunction::Always),
+        ),
         stencil: wgpu::StencilState {
             front: parse_stencil_face(&ds.stencil_front),
             back: parse_stencil_face(&ds.stencil_back),
@@ -2068,7 +2601,7 @@ unsafe fn build_render_pipeline(
                 .iter()
                 .map(|t| {
                     t.as_ref().map(|t| wgpu::ColorTargetState {
-                        format: parse_texture_format(&t.format),
+                        format: t.format.0,
                         blend: t.blend.as_ref().map(|b| wgpu::BlendState {
                             color: parse_blend_component(&b.color),
                             alpha: parse_blend_component(&b.alpha),
@@ -2080,11 +2613,7 @@ unsafe fn build_render_pipeline(
         })
         .unwrap_or_default();
 
-    let fragment_entry = desc
-        .fragment
-        .as_ref()
-        .and_then(|f| f.entry_point.as_deref())
-        .unwrap_or("fs_main");
+    let fragment_entry = desc.fragment.as_ref().and_then(|f| f.entry_point.as_deref());
 
     let fragment_state =
         if let (Some(fmp), Some(_)) = (fragment_module_ptr, desc.fragment.as_ref()) {
@@ -2111,7 +2640,7 @@ unsafe fn build_render_pipeline(
         depth_stencil,
         multisample,
         fragment: fragment_state,
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     })
 }
@@ -2170,16 +2699,19 @@ pub unsafe extern "C" fn js_webgpu_device_create_render_pipeline(
     };
     let desc: RenderPipelineDescriptor = match serde_json::from_str(&json) {
         Ok(d) => d,
-        Err(_) => return 0,
+        Err(e) => {
+            report_on(device_handle, format!("createRenderPipeline: {e}"));
+            return 0;
+        }
     };
     let Some((layout_ptr, vmod_ptr, fmod_ptr, _)) = resolve_render_pipeline_handles(&desc) else {
         return 0;
     };
 
-    with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+    with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
         let pipeline = build_render_pipeline(&d.0, &desc, layout_ptr, vmod_ptr, fmod_ptr);
         register_handle(WGPURenderPipeline(pipeline))
-    })
+    }))
     .unwrap_or(0)
 }
 
@@ -2192,8 +2724,10 @@ pub extern "C" fn js_webgpu_render_pipeline_get_bind_group_layout(
     index: u32,
 ) -> Handle {
     with_handle::<WGPURenderPipeline, _, _>(pipeline_handle, |p| {
-        let bgl = p.0.get_bind_group_layout(index);
-        register_handle(WGPUBindGroupLayout(bgl))
+        guarded(0, || {
+            let bgl = p.0.get_bind_group_layout(index);
+            register_handle(WGPUBindGroupLayout(bgl))
+        })
     })
     .unwrap_or(0)
 }
@@ -2218,8 +2752,16 @@ pub unsafe extern "C" fn js_webgpu_device_create_render_pipeline_async(
         promise.reject_string("webgpu createRenderPipelineAsync: missing descriptor");
         return raw;
     };
+    // The error scopes pushed on the JS thread, carried to the worker, so
+    // they catch the pipeline's errors. Await the pipeline before popping.
+    let Some(carried) =
+        with_handle::<WGPUDevice, _, _>(device_handle, |d| d.0.carry_error_scopes())
+    else {
+        promise.reject_string("webgpu createRenderPipelineAsync: invalid device handle");
+        return raw;
+    };
 
-    spawn_blocking(move || {
+    spawn_blocking(move || carried.run(|| {
         let desc: RenderPipelineDescriptor = match serde_json::from_str(&json) {
             Ok(d) => d,
             Err(e) => {
@@ -2238,17 +2780,26 @@ pub unsafe extern "C" fn js_webgpu_device_create_render_pipeline_async(
             return;
         };
 
-        let outcome = with_handle::<WGPUDevice, _, _>(device_handle, |d| unsafe {
-            let pipeline = build_render_pipeline(&d.0, &desc, layout_ptr, vmod_ptr, fmod_ptr);
-            register_handle(WGPURenderPipeline(pipeline))
+        // A pipeline error rejects (`create_or_reason`); an error of
+        // another kind goes to the carried scopes, or the device's handler.
+        let outcome = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+            create_or_reason(&d.0, || unsafe {
+                build_render_pipeline(&d.0, &desc, layout_ptr, vmod_ptr, fmod_ptr)
+            })
+            // Registered only once it is known to be good, so a rejected
+            // pipeline leaves no handle behind.
+            .map(|pipeline| register_handle(WGPURenderPipeline(pipeline)))
         });
         match outcome {
-            Some(h) => promise.resolve(JsValue::from_number(h as f64)),
+            Some(Err(reason)) => {
+                promise.reject_string(&format!("webgpu createRenderPipelineAsync: {reason}"))
+            }
+            Some(Ok(h)) => promise.resolve(JsValue::from_number(h as f64)),
             None => {
                 promise.reject_string("webgpu createRenderPipelineAsync: invalid device handle")
             }
         }
-    });
+    }));
     raw
 }
 
@@ -2271,8 +2822,16 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline_async(
         promise.reject_string("webgpu createComputePipelineAsync: missing descriptor");
         return raw;
     };
+    // The error scopes pushed on the JS thread, carried to the worker, so
+    // they catch the pipeline's errors. Await the pipeline before popping.
+    let Some(carried) =
+        with_handle::<WGPUDevice, _, _>(device_handle, |d| d.0.carry_error_scopes())
+    else {
+        promise.reject_string("webgpu createComputePipelineAsync: invalid device handle");
+        return raw;
+    };
 
-    spawn_blocking(move || {
+    spawn_blocking(move || carried.run(|| {
         let desc: ComputePipelineDescriptor = match serde_json::from_str(&json) {
             Ok(d) => d,
             Err(e) => {
@@ -2311,28 +2870,32 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline_async(
                 return;
             }
         };
-        let entry_point = desc.compute.entry_point.as_deref().unwrap_or("main");
+        let entry_point = desc.compute.entry_point.as_deref();
 
-        let outcome = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
-            let pipeline = d.0.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        // As `createRenderPipelineAsync`.
+        let outcome = with_handle::<WGPUDevice, _, _>(device_handle, |d| create_or_reason(&d.0, || {
+            d.0.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: desc.label.as_deref(),
                 layout: layout_ptr.map(|p| unsafe { &*p }),
                 module: unsafe { &*module_ptr },
                 entry_point,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
-            });
-            register_handle(WGPUComputePipeline(pipeline))
-        });
+            })
+        })
+        .map(|pipeline| register_handle(WGPUComputePipeline(pipeline))));
         match outcome {
-            Some(h) => promise.resolve(JsValue::from_number(h as f64)),
+            Some(Err(reason)) => {
+                promise.reject_string(&format!("webgpu createComputePipelineAsync: {reason}"))
+            }
+            Some(Ok(h)) => promise.resolve(JsValue::from_number(h as f64)),
             None => {
                 promise.reject_string(
                     "webgpu createComputePipelineAsync: invalid device handle",
                 )
             }
         }
-    });
+    }));
     raw
 }
 
@@ -2368,7 +2931,11 @@ struct ColorClearValue {
     a: f64,
 }
 
+// The stencil fields and the read-only flags are parsed so a spec
+// descriptor deserializes, but bgpu's `DepthTarget` has no place for them
+// yet (see `beginRenderPass`).
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct RenderPassDepthStencilAttachmentDesc {
     view: i64,
     #[serde(rename = "depthClearValue", default)]
@@ -2423,13 +2990,6 @@ fn parse_load_op_f32(s: Option<&str>, clear: f32) -> wgpu::LoadOp<f32> {
     }
 }
 
-fn parse_load_op_u32(s: Option<&str>, clear: u32) -> wgpu::LoadOp<u32> {
-    match s.unwrap_or("clear") {
-        "load" => wgpu::LoadOp::Load,
-        _ => wgpu::LoadOp::Clear(clear),
-    }
-}
-
 fn parse_store_op(s: Option<&str>) -> wgpu::StoreOp {
     match s.unwrap_or("store") {
         "discard" => wgpu::StoreOp::Discard,
@@ -2438,10 +2998,8 @@ fn parse_store_op(s: Option<&str>) -> wgpu::StoreOp {
 }
 
 /// `encoder.beginRenderPass(descriptor) -> GPURenderPassEncoder` —
-/// synchronous. Same `forget_lifetime()` trick as `beginComputePass`:
-/// the registry holds the pass as a 'static-flavoured owned value;
-/// the user is contractually obligated to `pass.end()` before
-/// `encoder.finish()`.
+/// synchronous. The pass owns the encoder until `pass.end()` gives it
+/// back (see [`WGPUCommandEncoder`]).
 ///
 /// # Safety
 ///
@@ -2458,6 +3016,26 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
         Ok(d) => d,
         Err(_) => return 0,
     };
+
+    // Every view and the occlusion query set must name a live object:
+    // otherwise the command is refused and the encoder is invalid.
+    let mut named: Vec<(Handle, Kind)> = Vec::new();
+    for att in desc.color_attachments.iter().flatten() {
+        named.push((att.view, Kind::TextureView));
+        if let Some(r) = att.resolve_target {
+            named.push((r, Kind::TextureView));
+        }
+    }
+    if let Some(d) = &desc.depth_stencil_attachment {
+        named.push((d.view, Kind::TextureView));
+    }
+    if let Some(q) = desc.occlusion_query_set {
+        named.push((q, Kind::QuerySet));
+    }
+    if let Some(why) = missing(&named) {
+        refuse_on_encoder(encoder_handle, "beginRenderPass", why);
+        return 0;
+    }
 
     // Resolve all texture-view + query-set handles up front so the
     // wgpu call only sees registry-pinned `&` references.
@@ -2504,76 +3082,110 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
         None => None,
     };
 
-    with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
-        let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else {
-            return 0;
-        };
+    if desc.occlusion_query_set.is_some() && occlusion_qs_ptr.is_none() {
+        return 0;
+    }
 
-        let color_attachments: Vec<Option<wgpu::RenderPassColorAttachment>> = desc
-            .color_attachments
-            .iter()
-            .zip(view_ptrs.iter())
-            .map(|(att, ptrs)| match (att, ptrs) {
-                (Some(att), Some((view_ptr, resolve_ptr))) => {
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: unsafe { &**view_ptr },
-                        resolve_target: resolve_ptr.map(|p| unsafe { &*p }),
-                        ops: wgpu::Operations {
-                            load: parse_load_op_color(
-                                att.load_op.as_deref(),
-                                att.clear_value.as_ref(),
-                            ),
-                            store: parse_store_op(att.store_op.as_deref()),
-                        },
-                    })
-                }
-                _ => None,
-            })
-            .collect();
+    let color: Vec<Option<ColorRecording>> = desc
+        .color_attachments
+        .iter()
+        .zip(view_ptrs.iter())
+        .map(|(att, ptrs)| match (att, ptrs) {
+            (Some(att), Some((view_ptr, resolve_ptr))) => Some((
+                unsafe { (**view_ptr).clone() },
+                parse_load_op_color(att.load_op.as_deref(), att.clear_value.as_ref()),
+                parse_store_op(att.store_op.as_deref()),
+                resolve_ptr.map(|r| unsafe { (*r).clone() }),
+            )),
+            _ => None,
+        })
+        .collect();
 
-        let depth_stencil =
-            if let (Some(d), Some(vp)) = (&desc.depth_stencil_attachment, depth_view_ptr) {
-                Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: unsafe { &*vp },
-                    depth_ops: if d.depth_load_op.is_some() || d.depth_store_op.is_some() {
-                        Some(wgpu::Operations {
-                            load: parse_load_op_f32(d.depth_load_op.as_deref(), d.depth_clear_value),
-                            store: parse_store_op(d.depth_store_op.as_deref()),
-                        })
-                    } else if d.depth_read_only {
-                        None
-                    } else {
-                        None
-                    },
-                    stencil_ops: if d.stencil_load_op.is_some() || d.stencil_store_op.is_some() {
-                        Some(wgpu::Operations {
-                            load: parse_load_op_u32(
-                                d.stencil_load_op.as_deref(),
-                                d.stencil_clear_value,
-                            ),
-                            store: parse_store_op(d.stencil_store_op.as_deref()),
-                        })
-                    } else if d.stencil_read_only {
-                        None
-                    } else {
-                        None
-                    },
-                })
+    let depth: Option<DepthRecording> = match (&desc.depth_stencil_attachment, depth_view_ptr) {
+        (Some(d), Some(vp)) => {
+            // A depth attachment without depth ops (stencil-only or
+            // depth-read-only in the spec) loads and keeps the depth.
+            let (load, store) = if d.depth_load_op.is_some() || d.depth_store_op.is_some() {
+                (
+                    parse_load_op_f32(d.depth_load_op.as_deref(), d.depth_clear_value),
+                    parse_store_op(d.depth_store_op.as_deref()),
+                )
+            } else {
+                (wgpu::LoadOp::Load, wgpu::StoreOp::Store)
+            };
+            // The stencil's ops, when the pass says them (a format with a
+            // stencil). Otherwise bgpu follows the depth's load.
+            let stencil = if d.stencil_load_op.is_some() || d.stencil_store_op.is_some() {
+                let load = match d.stencil_load_op.as_deref().unwrap_or("clear") {
+                    "load" => wgpu::LoadOp::Load,
+                    _ => wgpu::LoadOp::Clear(d.stencil_clear_value),
+                };
+                Some((load, parse_store_op(d.stencil_store_op.as_deref())))
             } else {
                 None
             };
+            Some((
+                unsafe { (*vp).clone() },
+                load,
+                store,
+                stencil,
+                (d.depth_read_only, d.stencil_read_only),
+            ))
+        }
+        _ => None,
+    };
 
-        let pass = encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
+    let occlusion = occlusion_qs_ptr.map(|q| unsafe { (*q).clone() });
+
+    with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
+        let mut slot = ce.0.lock();
+        let Some(encoder) = ce.take_for_pass(&mut slot, "beginRenderPass") else {
+            return 0;
+        };
+        let pass = guarded(None, || {
+            let color: Vec<Option<wgpu::ColorTarget<'_>>> = color
+                .iter()
+                .map(|c| {
+                    c.as_ref().map(|(view, load, store, resolve)| {
+                        let target = wgpu::ColorTarget::new(view, *load, *store);
+                        match resolve {
+                            Some(r) => target.with_resolve_target(r),
+                            None => target,
+                        }
+                    })
+                })
+                .collect();
+            let depth = depth
+                .as_ref()
+                .map(|(view, load, store, stencil, (depth_ro, stencil_ro))| {
+                    let mut target = wgpu::DepthTarget::new(view, *load, *store);
+                    if let Some((sl, ss)) = stencil {
+                        target = target.with_stencil(*sl, *ss);
+                    }
+                    if *depth_ro {
+                        target = target.read_only_depth();
+                    }
+                    if *stencil_ro {
+                        target = target.read_only_stencil();
+                    }
+                    target
+                });
+            let targets = wgpu::RenderTargets {
                 label: desc.label.as_deref(),
-                color_attachments: &color_attachments,
-                depth_stencil_attachment: depth_stencil,
-                timestamp_writes: None,
-                occlusion_query_set: occlusion_qs_ptr.map(|p| unsafe { &*p }),
+                color: &color,
+                depth,
+                timestamps: None,
+            };
+            Some(match &occlusion {
+                Some(queries) => encoder.into_render_pass(|e| e.begin_render_occluded(&targets, queries)),
+                None => encoder.into_render_pass(|e| e.begin_render(&targets)),
             })
-            .forget_lifetime();
-        register_handle(WGPURenderPass(Mutex::new(Some(pass))))
+        });
+        let Some(pass) = pass else {
+            *slot = EncoderSlot::Invalid;
+            return 0;
+        };
+        register_handle(WGPURenderPass(Mutex::new(Some(LivePass { encoder_handle, pass }))))
     })
     .unwrap_or(0)
 }
@@ -2588,7 +3200,7 @@ pub extern "C" fn js_webgpu_render_pass_set_pipeline(
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let _ = with_handle::<WGPURenderPipeline, _, _>(pipeline_handle, |p| {
-            pass.set_pipeline(&p.0);
+            pass.record(RenderCommand::SetPipeline(p.0.clone()));
         });
     });
 }
@@ -2604,7 +3216,7 @@ pub extern "C" fn js_webgpu_render_pass_set_bind_group(
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let _ = with_handle::<WGPUBindGroup, _, _>(bind_group_handle, |bg| {
-            pass.set_bind_group(index, &bg.0, &[]);
+            pass.record(RenderCommand::SetBindGroup(index, bg.0.clone(), Vec::new()));
         });
     });
 }
@@ -2630,7 +3242,7 @@ pub unsafe extern "C" fn js_webgpu_render_pass_set_bind_group_dyn(
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let _ = with_handle::<WGPUBindGroup, _, _>(bind_group_handle, |bg| {
-            pass.set_bind_group(index, &bg.0, &offsets);
+            pass.record(RenderCommand::SetBindGroup(index, bg.0.clone(), offsets));
         });
     });
 }
@@ -2655,7 +3267,7 @@ pub unsafe extern "C" fn js_webgpu_compute_pass_set_bind_group_dyn(
         let mut slot = cp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let _ = with_handle::<WGPUBindGroup, _, _>(bind_group_handle, |bg| {
-            pass.set_bind_group(index, &bg.0, &offsets);
+            pass.record(ComputeCommand::SetBindGroup(index, bg.0.clone(), offsets));
         });
     });
 }
@@ -2672,11 +3284,14 @@ pub extern "C" fn js_webgpu_render_pass_set_vertex_buffer(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot_g = rp.0.lock();
         let Some(pass) = slot_g.as_mut() else { return };
+        if let Some(why) = missing(&[(buffer_handle, Kind::Buffer)]) {
+            refuse_on_encoder(pass.encoder_handle, "setVertexBuffer", why);
+            return;
+        }
         let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
             let off = offset.max(0.0) as u64;
             let sz = size.max(0.0) as u64;
-            let bs = if sz == 0 { b.0.slice(off..) } else { b.0.slice(off..off + sz) };
-            pass.set_vertex_buffer(slot, bs);
+            pass.record(RenderCommand::SetVertexBuffer(slot, b.0.clone(), off, sz));
         });
     });
 }
@@ -2698,11 +3313,19 @@ pub unsafe extern "C" fn js_webgpu_render_pass_set_index_buffer(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot_g = rp.0.lock();
         let Some(pass) = slot_g.as_mut() else { return };
+        if let Some(why) = missing(&[(buffer_handle, Kind::Buffer)]) {
+            refuse_on_encoder(pass.encoder_handle, "setIndexBuffer", why);
+            return;
+        }
         let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
             let off = offset.max(0.0) as u64;
             let sz = size.max(0.0) as u64;
-            let bs = if sz == 0 { b.0.slice(off..) } else { b.0.slice(off..off + sz) };
-            pass.set_index_buffer(bs, parse_index_format(&format));
+            pass.record(RenderCommand::SetIndexBuffer(
+                b.0.clone(),
+                parse_index_format(&format),
+                off,
+                sz,
+            ));
         });
     });
 }
@@ -2720,10 +3343,10 @@ pub extern "C" fn js_webgpu_render_pass_draw(
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let inst = instance_count.max(1);
-        pass.draw(
+        pass.record(RenderCommand::Draw(
             first_vertex..first_vertex + vertex_count,
             first_instance..first_instance + inst,
-        );
+        ));
     });
 }
 
@@ -2741,11 +3364,11 @@ pub extern "C" fn js_webgpu_render_pass_draw_indexed(
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         let inst = instance_count.max(1);
-        pass.draw_indexed(
+        pass.record(RenderCommand::DrawIndexed(
             first_index..first_index + index_count,
             base_vertex,
             first_instance..first_instance + inst,
-        );
+        ));
     });
 }
 
@@ -2763,7 +3386,7 @@ pub extern "C" fn js_webgpu_render_pass_set_viewport(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.set_viewport(x, y, w, h, min_depth, max_depth);
+        pass.record(RenderCommand::SetViewport([x, y, w, h, min_depth, max_depth]));
     });
 }
 
@@ -2779,7 +3402,7 @@ pub extern "C" fn js_webgpu_render_pass_set_scissor_rect(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.set_scissor_rect(x, y, w, h);
+        pass.record(RenderCommand::SetScissorRect(x, y, w, h));
     });
 }
 
@@ -2796,7 +3419,7 @@ pub extern "C" fn js_webgpu_render_pass_set_blend_constant(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.set_blend_constant(wgpu::Color { r, g, b, a });
+        pass.record(RenderCommand::SetBlendConstant(wgpu::Color { r, g, b, a }));
     });
 }
 
@@ -2809,7 +3432,7 @@ pub extern "C" fn js_webgpu_render_pass_set_stencil_reference(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.set_stencil_reference(reference);
+        pass.record(RenderCommand::SetStencilReference(reference));
     });
 }
 
@@ -2822,7 +3445,7 @@ pub extern "C" fn js_webgpu_render_pass_begin_occlusion_query(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.begin_occlusion_query(query_index);
+        pass.record(RenderCommand::BeginOcclusionQuery(query_index));
     });
 }
 
@@ -2832,15 +3455,21 @@ pub extern "C" fn js_webgpu_render_pass_end_occlusion_query(pass_handle: Handle)
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.end_occlusion_query();
+        pass.record(RenderCommand::EndOcclusionQuery);
     });
 }
 
-/// `pass.end()`.
+/// `pass.end()` — ends the bgpu render pass and gives the encoder back.
 #[no_mangle]
 pub extern "C" fn js_webgpu_render_pass_end(pass_handle: Handle) {
-    let _ = take_handle::<WGPURenderPass>(pass_handle);
+    let live = take_handle::<WGPURenderPass>(pass_handle).and_then(|p| p.0.into_inner());
     drop_handle(pass_handle);
+    let Some(live) = live else { return };
+    let LivePass { encoder_handle, pass } = live;
+    let encoder = guarded(None, || Some(pass.end()));
+    let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
+        ce.give_back(&mut ce.0.lock(), encoder);
+    });
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -2882,20 +3511,24 @@ pub unsafe extern "C" fn js_webgpu_device_create_query_set(
         _ => wgpu::QueryType::Occlusion,
     };
 
-    with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+    with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
         let qs = d.0.create_query_set(&wgpu::QuerySetDescriptor {
             label: desc.label.as_deref(),
             ty,
             count: desc.count,
         });
         register_handle(WGPUQuerySet(qs))
-    })
+    }))
     .unwrap_or(0)
 }
 
-/// `querySet.destroy()` — release. Idempotent.
+/// `querySet.destroy()` — frees the handle; bgpu frees the queries with
+/// the last reference, after the work that writes them. A later use of
+/// the handle is a validation error and invalidates its encoder.
+/// Idempotent.
 #[no_mangle]
 pub extern "C" fn js_webgpu_query_set_destroy(query_set_handle: Handle) {
+    let _ = with_handle::<WGPUQuerySet, _, _>(query_set_handle, |q| guarded((), || q.0.destroy()));
     let _ = take_handle::<WGPUQuerySet>(query_set_handle);
     drop_handle(query_set_handle);
 }
@@ -2912,15 +3545,24 @@ pub extern "C" fn js_webgpu_command_encoder_resolve_query_set(
 ) {
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else { return };
+        if ce.open(&mut slot, "resolveQuerySet").is_none() {
+            return;
+        }
+        if let Some(why) = missing(&[(query_set, Kind::QuerySet), (destination, Kind::Buffer)]) {
+            ce.invalidate(&mut slot, format!("resolveQuerySet: {why}"));
+            return;
+        }
+        let Some(encoder) = ce.open(&mut slot, "resolveQuerySet") else { return };
         let _ = with_handle::<WGPUQuerySet, _, _>(query_set, |qs| {
             let _ = with_handle::<WGPUBuffer, _, _>(destination, |b| {
-                encoder.resolve_query_set(
-                    &qs.0,
-                    first_query..first_query + query_count,
-                    &b.0,
-                    destination_offset.max(0.0) as u64,
-                );
+                guarded((), || {
+                    encoder.resolve_query_set(
+                        &qs.0,
+                        first_query..first_query + query_count,
+                        &b.0,
+                        destination_offset.max(0.0) as u64,
+                    );
+                });
             });
         });
     });
@@ -3008,39 +3650,45 @@ pub unsafe extern "C" fn js_webgpu_queue_write_texture(
         };
 
         let _ = with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
+            if let Some(why) = missing(&[(call.destination.texture, Kind::Texture)]) {
+                report_on(q.device_handle, format!("writeTexture: {why}"));
+                return;
+            }
             let _ = with_handle::<WGPUTexture, _, _>(call.destination.texture, |t| {
                 let origin = call.destination.origin.unwrap_or_default();
-                q.queue.write_texture(
-                    wgpu::ImageCopyTexture {
-                        texture: &t.0,
-                        mip_level: call.destination.mip_level,
-                        origin: wgpu::Origin3d {
-                            x: origin.x,
-                            y: origin.y,
-                            z: origin.z,
+                guarded((), || {
+                    q.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &t.0,
+                            mip_level: call.destination.mip_level,
+                            origin: wgpu::Origin3d {
+                                x: origin.x,
+                                y: origin.y,
+                                z: origin.z,
+                            },
+                            aspect: parse_texture_aspect(call.destination.aspect.as_deref()),
                         },
-                        aspect: parse_texture_aspect(call.destination.aspect.as_deref()),
-                    },
-                    bytes,
-                    wgpu::ImageDataLayout {
-                        offset: call.data_layout.offset,
-                        bytes_per_row: if call.data_layout.bytes_per_row == 0 {
-                            None
-                        } else {
-                            Some(call.data_layout.bytes_per_row)
+                        bytes,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: call.data_layout.offset,
+                            bytes_per_row: if call.data_layout.bytes_per_row == 0 {
+                                None
+                            } else {
+                                Some(call.data_layout.bytes_per_row)
+                            },
+                            rows_per_image: if call.data_layout.rows_per_image == 0 {
+                                None
+                            } else {
+                                Some(call.data_layout.rows_per_image)
+                            },
                         },
-                        rows_per_image: if call.data_layout.rows_per_image == 0 {
-                            None
-                        } else {
-                            Some(call.data_layout.rows_per_image)
+                        wgpu::Extent3d {
+                            width: call.size.width,
+                            height: call.size.height,
+                            depth_or_array_layers: call.size.depth_or_array_layers,
                         },
-                    },
-                    wgpu::Extent3d {
-                        width: call.size.width,
-                        height: call.size.height,
-                        depth_or_array_layers: call.size.depth_or_array_layers,
-                    },
-                );
+                    )
+                });
             });
         });
     });
@@ -3087,43 +3735,52 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_copy_buffer_to_texture(
 
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else { return };
+        if ce.open(&mut slot, "copyBufferToTexture").is_none() {
+            return;
+        }
+        if let Some(why) = missing(&[(call.source.buffer, Kind::Buffer), (call.destination.texture, Kind::Texture)]) {
+            ce.invalidate(&mut slot, format!("copyBufferToTexture: {why}"));
+            return;
+        }
+        let Some(encoder) = ce.open(&mut slot, "copyBufferToTexture") else { return };
         let _ = with_handle::<WGPUBuffer, _, _>(call.source.buffer, |sb| {
             let _ = with_handle::<WGPUTexture, _, _>(call.destination.texture, |dt| {
                 let dorigin = call.destination.origin.clone().unwrap_or_default();
-                encoder.copy_buffer_to_texture(
-                    wgpu::ImageCopyBuffer {
-                        buffer: &sb.0,
-                        layout: wgpu::ImageDataLayout {
-                            offset: call.source.offset,
-                            bytes_per_row: if call.source.bytes_per_row == 0 {
-                                None
-                            } else {
-                                Some(call.source.bytes_per_row)
-                            },
-                            rows_per_image: if call.source.rows_per_image == 0 {
-                                None
-                            } else {
-                                Some(call.source.rows_per_image)
+                guarded((), || {
+                    encoder.copy_buffer_to_texture(
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &sb.0,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: call.source.offset,
+                                bytes_per_row: if call.source.bytes_per_row == 0 {
+                                    None
+                                } else {
+                                    Some(call.source.bytes_per_row)
+                                },
+                                rows_per_image: if call.source.rows_per_image == 0 {
+                                    None
+                                } else {
+                                    Some(call.source.rows_per_image)
+                                },
                             },
                         },
-                    },
-                    wgpu::ImageCopyTexture {
-                        texture: &dt.0,
-                        mip_level: call.destination.mip_level,
-                        origin: wgpu::Origin3d {
-                            x: dorigin.x,
-                            y: dorigin.y,
-                            z: dorigin.z,
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &dt.0,
+                            mip_level: call.destination.mip_level,
+                            origin: wgpu::Origin3d {
+                                x: dorigin.x,
+                                y: dorigin.y,
+                                z: dorigin.z,
+                            },
+                            aspect: parse_texture_aspect(call.destination.aspect.as_deref()),
                         },
-                        aspect: parse_texture_aspect(call.destination.aspect.as_deref()),
-                    },
-                    wgpu::Extent3d {
-                        width: call.size.width,
-                        height: call.size.height,
-                        depth_or_array_layers: call.size.depth_or_array_layers,
-                    },
-                );
+                        wgpu::Extent3d {
+                            width: call.size.width,
+                            height: call.size.height,
+                            depth_or_array_layers: call.size.depth_or_array_layers,
+                        },
+                    );
+                });
             });
         });
     });
@@ -3149,43 +3806,52 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_copy_texture_to_buffer(
 
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else { return };
+        if ce.open(&mut slot, "copyTextureToBuffer").is_none() {
+            return;
+        }
+        if let Some(why) = missing(&[(call.source.texture, Kind::Texture), (call.destination.buffer, Kind::Buffer)]) {
+            ce.invalidate(&mut slot, format!("copyTextureToBuffer: {why}"));
+            return;
+        }
+        let Some(encoder) = ce.open(&mut slot, "copyTextureToBuffer") else { return };
         let _ = with_handle::<WGPUTexture, _, _>(call.source.texture, |st| {
             let _ = with_handle::<WGPUBuffer, _, _>(call.destination.buffer, |db| {
                 let sorigin = call.source.origin.clone().unwrap_or_default();
-                encoder.copy_texture_to_buffer(
-                    wgpu::ImageCopyTexture {
-                        texture: &st.0,
-                        mip_level: call.source.mip_level,
-                        origin: wgpu::Origin3d {
-                            x: sorigin.x,
-                            y: sorigin.y,
-                            z: sorigin.z,
-                        },
-                        aspect: parse_texture_aspect(call.source.aspect.as_deref()),
-                    },
-                    wgpu::ImageCopyBuffer {
-                        buffer: &db.0,
-                        layout: wgpu::ImageDataLayout {
-                            offset: call.destination.offset,
-                            bytes_per_row: if call.destination.bytes_per_row == 0 {
-                                None
-                            } else {
-                                Some(call.destination.bytes_per_row)
+                guarded((), || {
+                    encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &st.0,
+                            mip_level: call.source.mip_level,
+                            origin: wgpu::Origin3d {
+                                x: sorigin.x,
+                                y: sorigin.y,
+                                z: sorigin.z,
                             },
-                            rows_per_image: if call.destination.rows_per_image == 0 {
-                                None
-                            } else {
-                                Some(call.destination.rows_per_image)
+                            aspect: parse_texture_aspect(call.source.aspect.as_deref()),
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &db.0,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: call.destination.offset,
+                                bytes_per_row: if call.destination.bytes_per_row == 0 {
+                                    None
+                                } else {
+                                    Some(call.destination.bytes_per_row)
+                                },
+                                rows_per_image: if call.destination.rows_per_image == 0 {
+                                    None
+                                } else {
+                                    Some(call.destination.rows_per_image)
+                                },
                             },
                         },
-                    },
-                    wgpu::Extent3d {
-                        width: call.size.width,
-                        height: call.size.height,
-                        depth_or_array_layers: call.size.depth_or_array_layers,
-                    },
-                );
+                        wgpu::Extent3d {
+                            width: call.size.width,
+                            height: call.size.height,
+                            depth_or_array_layers: call.size.depth_or_array_layers,
+                        },
+                    );
+                });
             });
         });
     });
@@ -3211,38 +3877,47 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_copy_texture_to_texture(
 
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
-        let Some(encoder) = slot.as_mut() else { return };
+        if ce.open(&mut slot, "copyTextureToTexture").is_none() {
+            return;
+        }
+        if let Some(why) = missing(&[(call.source.texture, Kind::Texture), (call.destination.texture, Kind::Texture)]) {
+            ce.invalidate(&mut slot, format!("copyTextureToTexture: {why}"));
+            return;
+        }
+        let Some(encoder) = ce.open(&mut slot, "copyTextureToTexture") else { return };
         let _ = with_handle::<WGPUTexture, _, _>(call.source.texture, |st| {
             let _ = with_handle::<WGPUTexture, _, _>(call.destination.texture, |dt| {
                 let sorigin = call.source.origin.clone().unwrap_or_default();
                 let dorigin = call.destination.origin.clone().unwrap_or_default();
-                encoder.copy_texture_to_texture(
-                    wgpu::ImageCopyTexture {
-                        texture: &st.0,
-                        mip_level: call.source.mip_level,
-                        origin: wgpu::Origin3d {
-                            x: sorigin.x,
-                            y: sorigin.y,
-                            z: sorigin.z,
+                guarded((), || {
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &st.0,
+                            mip_level: call.source.mip_level,
+                            origin: wgpu::Origin3d {
+                                x: sorigin.x,
+                                y: sorigin.y,
+                                z: sorigin.z,
+                            },
+                            aspect: parse_texture_aspect(call.source.aspect.as_deref()),
                         },
-                        aspect: parse_texture_aspect(call.source.aspect.as_deref()),
-                    },
-                    wgpu::ImageCopyTexture {
-                        texture: &dt.0,
-                        mip_level: call.destination.mip_level,
-                        origin: wgpu::Origin3d {
-                            x: dorigin.x,
-                            y: dorigin.y,
-                            z: dorigin.z,
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &dt.0,
+                            mip_level: call.destination.mip_level,
+                            origin: wgpu::Origin3d {
+                                x: dorigin.x,
+                                y: dorigin.y,
+                                z: dorigin.z,
+                            },
+                            aspect: parse_texture_aspect(call.destination.aspect.as_deref()),
                         },
-                        aspect: parse_texture_aspect(call.destination.aspect.as_deref()),
-                    },
-                    wgpu::Extent3d {
-                        width: call.size.width,
-                        height: call.size.height,
-                        depth_or_array_layers: call.size.depth_or_array_layers,
-                    },
-                );
+                        wgpu::Extent3d {
+                            width: call.size.width,
+                            height: call.size.height,
+                            depth_or_array_layers: call.size.depth_or_array_layers,
+                        },
+                    );
+                });
             });
         });
     });
@@ -3412,7 +4087,7 @@ pub unsafe extern "C" fn js_webgpu_request_surface(descriptor_ptr: *const String
     // outlives the surface because the wrapper holds a +1 ref (released
     // in `surfaceDrop`).
     let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-        raw_display_handle: view.display_handle,
+        raw_display_handle: Some(view.display_handle),
         raw_window_handle: view.window_handle,
     };
     match instance().create_surface_unsafe(target) {
@@ -3455,7 +4130,7 @@ pub extern "C" fn js_webgpu_surface_from_native_view(view_ptr: i64) -> Handle {
         return 0;
     };
     let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-        raw_display_handle: display_handle,
+        raw_display_handle: Some(display_handle),
         raw_window_handle: window_handle,
     };
     // SAFETY: caller guarantees `view_ptr` references a live GPU-capable
@@ -3527,7 +4202,7 @@ pub unsafe extern "C" fn js_webgpu_surface_configure(
     #[derive(Deserialize)]
     struct CanvasConfig {
         device: Handle,
-        format: String,
+        format: Format,
         #[serde(default)]
         usage: Option<u32>,
         #[serde(rename = "alphaMode", default)]
@@ -3537,7 +4212,7 @@ pub unsafe extern "C" fn js_webgpu_surface_configure(
         #[serde(rename = "presentMode", default)]
         present_mode: Option<String>,
         #[serde(rename = "viewFormats", default)]
-        view_formats: Vec<String>,
+        view_formats: Vec<Format>,
     }
 
     let Some(json) = read_str(descriptor_ptr) else {
@@ -3545,7 +4220,19 @@ pub unsafe extern "C" fn js_webgpu_surface_configure(
     };
     let cfg: CanvasConfig = match serde_json::from_str(&json) {
         Ok(c) => c,
-        Err(_) => return,
+        Err(e) => {
+            // A configuration that cannot be read (a format that is no
+            // texture format, say) is a validation error on its device,
+            // and the surface is left as it was.
+            let device = serde_json::from_str::<serde_json::Value>(&json)
+                .ok()
+                .and_then(|v| v.get("device").and_then(serde_json::Value::as_i64));
+            match device {
+                Some(device) => report_on(device, format!("configure: {e}")),
+                None => eprintln!("webgpu: configure: {e}"),
+            }
+            return;
+        }
     };
 
     let config = wgpu::SurfaceConfiguration {
@@ -3554,7 +4241,7 @@ pub unsafe extern "C" fn js_webgpu_surface_configure(
             .usage
             .map(wgpu::TextureUsages::from_bits_truncate)
             .unwrap_or(wgpu::TextureUsages::RENDER_ATTACHMENT),
-        format: parse_texture_format(&cfg.format),
+        format: cfg.format.0,
         width: cfg.width.max(1),
         height: cfg.height.max(1),
         present_mode: parse_present_mode(cfg.present_mode.as_deref()),
@@ -3562,16 +4249,30 @@ pub unsafe extern "C" fn js_webgpu_surface_configure(
         view_formats: cfg
             .view_formats
             .iter()
-            .map(|s| parse_texture_format(s))
+            .map(|f| f.0)
             .collect(),
         desired_maximum_frame_latency: 2,
     };
 
     let _ = with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
+        // Kept as the surface's configuration (for a resize or a rebind)
+        // only if bgpu accepted it: a refused one is reported to the
+        // program's scopes and the previous configuration stays.
         let applied = with_handle::<WGPUDevice, _, _>(cfg.device, |d| {
-            s.surface.configure(&d.0, &config);
+            let scope = d.0.push_error_scope(wgpu::ErrorFilter::Validation);
+            let ran = guarded(false, || {
+                s.surface.configure(&d.0, &config);
+                true
+            });
+            match pollster::block_on(scope.pop()) {
+                Some(error) => {
+                    d.0.report_validation_error(error.to_string());
+                    false
+                }
+                None => ran,
+            }
         })
-        .is_some();
+        .unwrap_or(false);
         if applied {
             *s.config.lock() = Some(config.clone());
             #[cfg(target_os = "windows")]
@@ -3634,7 +4335,7 @@ fn rebind_surface_if_reparented(surface_handle: Handle) {
         return;
     };
     let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-        raw_display_handle: display_handle,
+        raw_display_handle: Some(display_handle),
         raw_window_handle: window_handle,
     };
     // SAFETY: `view_ptr` referenced a live view when the surface was
@@ -3663,7 +4364,7 @@ fn rebind_surface_if_reparented(surface_handle: Handle) {
         let config = s.config.lock().clone();
         if let Some(config) = config {
             let applied = with_handle::<WGPUDevice, _, _>(device, |d| {
-                s.surface.configure(&d.0, &config);
+                guarded((), || s.surface.configure(&d.0, &config));
             })
             .is_some();
             if applied {
@@ -3710,13 +4411,17 @@ pub extern "C" fn js_webgpu_surface_get_current_texture(surface_handle: Handle) 
     }
 
     let acquired = with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
-        match s.surface.get_current_texture() {
-            Ok(st) => {
+        match guarded(wgpu::CurrentSurfaceTexture::Lost, || s.surface.get_current_texture()) {
+            wgpu::CurrentSurfaceTexture::Success(st)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(st) => {
                 *s.current.lock() = Some(st);
                 true
             }
-            Err(e) => {
-                eprintln!("webgpu surfaceGetCurrentTexture: {e}");
+            // Not presentable yet (the view is not on screen, or no
+            // drawable came in time): `0`, and the caller retries.
+            wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Timeout => false,
+            other => {
+                eprintln!("webgpu surfaceGetCurrentTexture: {other:?}");
                 false
             }
         }
@@ -3747,7 +4452,7 @@ pub extern "C" fn js_webgpu_surface_get_current_texture(surface_handle: Handle) 
 pub extern "C" fn js_webgpu_surface_present(surface_handle: Handle) {
     let _ = with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
         if let Some(st) = s.current.lock().take() {
-            st.present();
+            guarded((), || st.present());
             #[cfg(target_os = "windows")]
             win32::diag("surfacePresent", s.view_ptr);
         }
@@ -4054,20 +4759,22 @@ mod tests {
     }
 
     #[test]
-    fn parse_format_known_and_fallback() {
+    fn parse_format_known_and_unknown() {
+        assert!(matches!(parse_texture_format("rgba8unorm"), Some(wgpu::TextureFormat::Rgba8Unorm)));
+        assert!(matches!(parse_texture_format("depth32float"), Some(wgpu::TextureFormat::Depth32Float)));
         assert!(matches!(
-            parse_texture_format("rgba8unorm"),
-            wgpu::TextureFormat::Rgba8Unorm
+            parse_texture_format("bc1-rgba-unorm-srgb"),
+            Some(wgpu::TextureFormat::Bc1RgbaUnormSrgb)
         ));
         assert!(matches!(
-            parse_texture_format("depth32float"),
-            wgpu::TextureFormat::Depth32Float
+            parse_texture_format("astc-10x8-unorm-srgb"),
+            Some(wgpu::TextureFormat::Astc {
+                block: wgpu::AstcBlock::B10x8,
+                channel: wgpu::AstcChannel::UnormSrgb
+            })
         ));
-        // Unknown format falls back to rgba8unorm — see fn doc comment.
-        assert!(matches!(
-            parse_texture_format("definitely-not-a-format"),
-            wgpu::TextureFormat::Rgba8Unorm
-        ));
+        assert!(parse_texture_format("astc-3x3-unorm").is_none());
+        assert!(parse_texture_format("definitely-not-a-format").is_none());
     }
 
     #[test]
@@ -4160,9 +4867,9 @@ mod tests {
         assert_eq!(d.size.width, 256);
         assert_eq!(d.size.height, 256);
         assert_eq!(d.size.depth_or_array_layers, 1); // default
-        assert_eq!(d.format, "rgba8unorm");
+        assert_eq!(d.format.0, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!(d.usage, 18);
-        assert_eq!(d.view_formats, vec!["rgba8unorm-srgb".to_string()]);
+        assert_eq!(d.view_formats, vec![Format(wgpu::TextureFormat::Rgba8UnormSrgb)]);
     }
 
     #[test]

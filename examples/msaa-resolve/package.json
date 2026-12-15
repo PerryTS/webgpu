@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-msaa-resolve",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU MSAA: draw at 4x, resolve, read the pixels back.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}

@@ -3,7 +3,7 @@ name = "perry-ext-webgpu"
 version = "0.1.2"
 edition = "2021"
 license = "MIT"
-description = "Native bindings for the WebGPU spec (backed by `wgpu`) for the Perry TypeScript-to-native compiler. Spec-faithful surface so shaders + pipelines authored against the browser WebGPU API run unmodified under perry. Closes PerryTS/perry#571."
+description = "Native bindings for the WebGPU spec (backed by bgpu, the Bloom engine's GPU layer) for the Perry TypeScript-to-native compiler. Spec-faithful surface so shaders + pipelines authored against the browser WebGPU API run unmodified under perry. Closes PerryTS/perry#571."
 repository = "https://github.com/PerryTS/webgpu"
 homepage = "https://github.com/PerryTS/webgpu"
 readme = "README.md"
@@ -21,21 +21,19 @@ perry-ffi = { git = "https://github.com/PerryTS/perry", branch = "main" }
 # wgpu is the native implementation of the WebGPU spec. We track
 # the latest stable release; it carries naga (the WGSL compiler)
 # transitively so we don't need to depend on it directly.
-wgpu = "22"
+# bgpu: the Bloom engine's own GPU layer (Metal / Vulkan / Direct3D 12 /
+# WebGPU, one backend per build), with a wgpu-shaped API — names follow
+# wgpu 29. Imported under the name `wgpu` so the port reads as a diff of
+# API differences, not of renames. Git dependency on the engine's main
+# until bgpu 0.1.0-alpha.1 is on crates.io (docs/rfc/0004-bgpu.md).
+wgpu = { package = "bgpu", version = "0.1.0-alpha.2" }
 
-# Async dispatch — every WebGPU async method (`requestAdapter`,
-# `requestDevice`, `createComputePipelineAsync`, `mapAsync`,
-# `onSubmittedWorkDone`) routes through `spawn_blocking` + a
-# tokio `block_on` to wait on the wgpu future, mirroring the
-# iroh-bindings async pattern.
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
-
-# pollster's `block_on` is needed for the no-runtime fallback in
-# `device.poll()` — wgpu's poll loop runs synchronously and we
-# don't always have a tokio runtime in scope when GC kicks in.
+# Async WebGPU methods run inside perry-ffi's `spawn_blocking`; bgpu's
+# futures (`request_adapter`, `request_device`, an error scope's `pop`) are
+# ready at once, and pollster's `block_on` takes their value.
 pollster = "0.3"
 
-# Once wgpu surfaces a callback we have to materialise on the
+# Once bgpu surfaces a callback we have to materialise on the
 # main thread, parking_lot's lighter Mutex avoids contention vs.
 # std's poison-tracking variant.
 parking_lot = "0.12"
@@ -52,9 +50,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # On-screen surface (`GPUSurface` / `GPUCanvasContext`). We build a
-# native view per platform and hand its raw handle to wgpu's
+# native view per platform and hand its raw handle to bgpu's
 # `create_surface_unsafe`, so we depend on `raw-window-handle` directly
-# (the same 0.6 line wgpu 22 re-exports). The native view is then handed
+# (the same 0.6 line bgpu re-exports as `bgpu::rwh`). The native view is then handed
 # to perry-ui's `perry_ui_embed_*` hook by the caller — see the
 # "On-screen surface" section in lib.rs.
 raw-window-handle = "0.6"

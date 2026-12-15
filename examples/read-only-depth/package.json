@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-read-only-depth",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU read-only depth: tested against, never written.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}

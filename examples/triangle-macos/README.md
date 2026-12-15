@@ -16,7 +16,7 @@ surfaceConfigure(surface, { device, format, width: 800, height: 600 });
 
 `BloomView` is perry-ui's "render-surface host for an external GPU renderer" —
 it reserves a GPU-capable native view and hands back its pointer
-(`NSView*` on macOS). wgpu attaches the `CAMetalLayer` itself.
+(`NSView*` on macOS). bgpu attaches the `CAMetalLayer` itself.
 
 ## Setup
 

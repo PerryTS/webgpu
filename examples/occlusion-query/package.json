@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-occlusion-query",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU occlusion queries: which draws had a sample pass the depth test.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}
