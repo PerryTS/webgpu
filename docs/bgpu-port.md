@@ -48,8 +48,9 @@ Vulkan on any target (in the app's `perry.toml`: `[native-library."@perryts/webg
 
 - **Vulkan on macOS (MoltenVK):** all nine headless examples print PASS. This found a binding bug Metal hid: a
   pipeline without `multisample` had sample mask 0, which Vulkan honours by drawing nothing.
-- **Windows (Direct3D 12):** all nine examples compile and link from macOS (PE32+ x86-64; imports `d3d12.dll`,
-  `dxgi.dll`, system DLLs and `VCRUNTIME140.dll`). Not run: no Windows machine.
+- **Windows (Direct3D 12):** all nine print PASS on an AMD Radeon 760M under Windows 11, cross-compiled from macOS
+  (#7). The `.exe`s import `d3d12.dll`, `dxgi.dll`, system DLLs and `VCRUNTIME140.dll`. bgpu's Direct3D 12 and
+  Vulkan adapters don't offer `depth32float-stencil8` yet (reported), so `features` skips it there.
 - **Linux (Vulkan):** all nine print PASS, cross-compiled for `linux-aarch64` and run in an Ubuntu 24.04 VM on Mesa's
   lavapipe (Vulkan 1.4). This found a binding hang the Mac hid; see below.
 - **Android (Vulkan):** all nine print PASS on the Pixel 8 emulator (Android 15, arm64). An Android program starts
