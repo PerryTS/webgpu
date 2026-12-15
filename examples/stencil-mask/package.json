@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-stencil-mask",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU stencil: mask half the target, draw through the mask, read the pixels back.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}

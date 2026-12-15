@@ -160,7 +160,8 @@ pub struct RenderPassRecording {
     label: Option<String>,
     /// View, load, store, and the resolve target if any.
     color: Vec<Option<ColorRecording>>,
-    depth: Option<(wgpu::TextureView, wgpu::LoadOp<f32>, wgpu::StoreOp)>,
+    /// View, depth load and store, and the stencil's if the pass says them.
+    depth: Option<DepthRecording>,
     commands: Vec<RenderCommand>,
 }
 
@@ -169,6 +170,13 @@ type ColorRecording = (
     wgpu::LoadOp<wgpu::Color>,
     wgpu::StoreOp,
     Option<wgpu::TextureView>,
+);
+
+type DepthRecording = (
+    wgpu::TextureView,
+    wgpu::LoadOp<f32>,
+    wgpu::StoreOp,
+    Option<(wgpu::LoadOp<u32>, wgpu::StoreOp)>,
 );
 
 enum RenderCommand {
@@ -180,6 +188,7 @@ enum RenderCommand {
     DrawIndexed(std::ops::Range<u32>, i32, std::ops::Range<u32>),
     SetViewport([f32; 6]),
     SetScissorRect(u32, u32, u32, u32),
+    SetStencilReference(u32),
 }
 
 /// A part of a buffer: `size == 0` means to its end, as the binding's
@@ -2678,16 +2687,11 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
         return 0;
     }
 
-    // bgpu's render targets (`RenderTargets`) have no stencil load/store
-    // of their own, no read-only depth and no occlusion query set (RFC 0004
-    // sections 6 and 8). Say so rather than draw something else silently.
+    // bgpu's render targets (`RenderTargets`) have no read-only depth and
+    // no occlusion query set (RFC 0004 sections 6 and 8). Say so rather
+    // than draw something else silently.
     if occlusion_qs_ptr.is_some() {
         not_in_bgpu("beginRenderPass: occlusionQuerySet");
-    }
-    if let Some(d) = &desc.depth_stencil_attachment {
-        if d.stencil_load_op.is_some() || d.stencil_store_op.is_some() {
-            not_in_bgpu("beginRenderPass: depthStencilAttachment stencil load/store");
-        }
     }
 
     let color = desc
@@ -2717,7 +2721,18 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
             } else {
                 (wgpu::LoadOp::Load, wgpu::StoreOp::Store)
             };
-            Some((unsafe { (*vp).clone() }, load, store))
+            // The stencil's ops, when the pass says them (a format with a
+            // stencil). Otherwise bgpu follows the depth's load.
+            let stencil = if d.stencil_load_op.is_some() || d.stencil_store_op.is_some() {
+                let load = match d.stencil_load_op.as_deref().unwrap_or("clear") {
+                    "load" => wgpu::LoadOp::Load,
+                    _ => wgpu::LoadOp::Clear(d.stencil_clear_value),
+                };
+                Some((load, parse_store_op(d.stencil_store_op.as_deref())))
+            } else {
+                None
+            };
+            Some((unsafe { (*vp).clone() }, load, store, stencil))
         }
         _ => None,
     };
@@ -2967,8 +2982,9 @@ pub extern "C" fn js_webgpu_render_pass_set_stencil_reference(
     reference: u32,
 ) {
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
-        let _ = (rp, reference);
-        not_in_bgpu("setStencilReference");
+        let mut slot = rp.0.lock();
+        let Some(pass) = slot.as_mut() else { return };
+        pass.commands.push(RenderCommand::SetStencilReference(reference));
     });
 }
 
@@ -3020,7 +3036,13 @@ pub extern "C" fn js_webgpu_render_pass_end(pass_handle: Handle) {
             let depth = rec
                 .depth
                 .as_ref()
-                .map(|(view, load, store)| wgpu::DepthTarget::new(view, *load, *store));
+                .map(|(view, load, store, stencil)| {
+                    let target = wgpu::DepthTarget::new(view, *load, *store);
+                    match stencil {
+                        Some((sl, ss)) => target.with_stencil(*sl, *ss),
+                        None => target,
+                    }
+                });
             let mut pass = encoder.begin_render(&wgpu::RenderTargets {
                 label: rec.label.as_deref(),
                 color: &color,
@@ -3048,6 +3070,9 @@ pub extern "C" fn js_webgpu_render_pass_end(pass_handle: Handle) {
                     }
                     RenderCommand::SetScissorRect(x, y, w, h) => {
                         pass.set_scissor_rect(*x, *y, *w, *h)
+                    }
+                    RenderCommand::SetStencilReference(reference) => {
+                        pass.set_stencil_reference(*reference)
                     }
                 }
             }
