@@ -162,7 +162,26 @@ function copy(src: any, dst: any): number {
   if (cb2 !== 0) failed++;
 }
 
-// 7. destroy() twice is fine.
+// 7. A render pass counting into a handle that is no query set at all.
+{
+  const target = deviceCreateTexture(device, {
+    size: { width: 4, height: 4 },
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+  devicePushErrorScope(device, "validation");
+  const enc = deviceCreateCommandEncoder(device);
+  const pass = commandEncoderBeginRenderPass(enc, {
+    colorAttachments: [{ view: textureCreateView(target), loadOp: "clear", storeOp: "store" }],
+    occlusionQuerySet: 987654 as any,
+  });
+  renderPassEnd(pass);
+  const cb = commandEncoderFinish(enc) as unknown as number;
+  check("render pass with no such query set", await devicePopErrorScope(device), true);
+  if (cb !== 0) failed++;
+}
+
+// 8. destroy() twice is fine.
 {
   const b = source();
   devicePushErrorScope(device, "validation");

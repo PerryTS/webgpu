@@ -323,21 +323,17 @@ fn guarded<R>(fallback: R, f: impl FnOnce() -> R) -> R {
 /// spec says, a validation or internal error rejects the promise (a
 /// `GPUPipelineError`) and does not reach the program's error scopes: the
 /// work runs inside scopes of its own, and the first error is the reason.
-fn create_or_reason(
-    device: &Device,
-    create: impl FnOnce() -> Handle,
-) -> Result<Handle, String> {
+fn create_or_reason<P>(device: &Device, create: impl FnOnce() -> P) -> Result<P, String> {
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let handle = guarded(0, create);
+    let made = guarded(None, || Some(create()));
     // Innermost first: popping an outer scope drops the ones inside it.
     let internal = pollster::block_on(internal.pop());
     let validation = pollster::block_on(validation.pop());
     match (validation, internal) {
         (Some(e), _) => Err(format!("GPUPipelineError (validation): {e}")),
         (None, Some(e)) => Err(format!("GPUPipelineError (internal): {e}")),
-        (None, None) if handle == 0 => Err("GPUPipelineError: pipeline creation failed".into()),
-        (None, None) => Ok(handle),
+        (None, None) => made.ok_or_else(|| "GPUPipelineError: pipeline creation failed".into()),
     }
 }
 
@@ -348,9 +344,7 @@ pub struct WGPUCommandBuffer(pub Mutex<Option<CommandBuffer>>);
 pub struct WGPUTexture(pub wgpu::Texture, pub Device);
 pub struct WGPUTextureView(pub wgpu::TextureView);
 pub struct WGPUSampler(pub wgpu::Sampler);
-/// A query set and whether `destroy()` was called. bgpu's destroy frees
-/// nothing early for query sets, so the binding refuses later use itself.
-pub struct WGPUQuerySet(pub wgpu::QuerySet, pub std::sync::atomic::AtomicBool);
+pub struct WGPUQuerySet(pub wgpu::QuerySet);
 
 // ════════════════════════════════════════════════════════════════════
 // Adapter / Device / Queue
@@ -597,14 +591,17 @@ pub unsafe extern "C" fn js_webgpu_device_create_buffer(
     .unwrap_or(0)
 }
 
-/// `buffer.destroy()` — bgpu frees the buffer's memory once the work
-/// before it is done (with `Validation::Full`, which every device here
-/// has). The handle stays, as WebGPU's object does: a later use of the
-/// buffer is a validation error, and a command buffer recorded with it
-/// before the destroy is refused at submit. Idempotent.
+/// `buffer.destroy()` — bgpu's destroy first, so a command buffer
+/// recorded with the buffer before it is refused at submit, and its
+/// memory goes once the work before it is done (`Validation::Full`, which
+/// every device here has). Then the handle is freed: perry has no GC to
+/// free it later. A later use of the handle is a validation error.
+/// Idempotent.
 #[no_mangle]
 pub extern "C" fn js_webgpu_buffer_destroy(buffer_handle: Handle) {
     let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| guarded((), || b.0.destroy()));
+    let _ = take_handle::<WGPUBuffer>(buffer_handle);
+    drop_handle(buffer_handle);
 }
 
 /// `buffer.mapAsync(mode, offset, size) -> Promise<undefined>` — make
@@ -1088,6 +1085,50 @@ impl<'de> Deserialize<'de> for Format {
     }
 }
 
+/// The kinds of object a command names by handle.
+#[derive(Clone, Copy)]
+enum Kind {
+    Buffer,
+    Texture,
+    TextureView,
+    QuerySet,
+}
+
+/// Why a command naming these objects is refused: the first handle that
+/// names no live object of its kind. A destroyed buffer, texture or query
+/// set has left the registry (perry has no GC hook, so `destroy()` is
+/// where the binding frees it), and handles are never reused.
+fn missing(objects: &[(Handle, Kind)]) -> Option<String> {
+    objects.iter().find_map(|&(h, kind)| {
+        let (live, name) = match kind {
+            Kind::Buffer => (with_handle::<WGPUBuffer, _, _>(h, |_| ()).is_some(), "GPUBuffer"),
+            Kind::Texture => (with_handle::<WGPUTexture, _, _>(h, |_| ()).is_some(), "GPUTexture"),
+            Kind::TextureView => {
+                (with_handle::<WGPUTextureView, _, _>(h, |_| ()).is_some(), "GPUTextureView")
+            }
+            Kind::QuerySet => (with_handle::<WGPUQuerySet, _, _>(h, |_| ()).is_some(), "GPUQuerySet"),
+        };
+        (!live).then(|| format!("{h} is no live {name} (destroyed, or never made)"))
+    })
+}
+
+/// A command the binding refuses on an encoder: a validation error, and
+/// the encoder is invalid from here on (or, while a pass holds it, once
+/// the pass ends). An encoder that is not open reports its own state.
+fn refuse_on_encoder(encoder_handle: Handle, call: &str, why: String) {
+    let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
+        let mut slot = ce.0.lock();
+        match &*slot {
+            EncoderSlot::Locked { .. } => ce.invalidate(&mut slot, format!("{call}: {why}")),
+            _ => {
+                if ce.open(&mut slot, call).is_some() {
+                    ce.invalidate(&mut slot, format!("{call}: {why}"));
+                }
+            }
+        }
+    });
+}
+
 /// A validation error on the device behind `device_handle`, for a call
 /// the binding refuses before bgpu sees it.
 fn report_on(device_handle: Handle, why: String) {
@@ -1522,10 +1563,14 @@ pub extern "C" fn js_webgpu_command_encoder_copy_buffer_to_buffer(
 ) {
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
+        if ce.open(&mut slot, "copyBufferToBuffer").is_none() {
+            return;
+        }
+        if let Some(why) = missing(&[(src, Kind::Buffer), (dst, Kind::Buffer)]) {
+            ce.invalidate(&mut slot, format!("copyBufferToBuffer: {why}"));
+            return;
+        }
         let Some(encoder) = ce.open(&mut slot, "copyBufferToBuffer") else { return };
-        // Resolve both buffers; we deliberately don't bail silently if
-        // either is unknown — wgpu will surface a validation error via
-        // the device's error scope, which is the spec-correct path.
         let _ = with_handle::<WGPUBuffer, _, _>(src, |sb| {
             let _ = with_handle::<WGPUBuffer, _, _>(dst, |db| {
                 guarded((), || {
@@ -1706,6 +1751,10 @@ pub unsafe extern "C" fn js_webgpu_queue_write_buffer(
             return;
         };
         let _ = with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
+            if let Some(why) = missing(&[(buffer_handle, Kind::Buffer)]) {
+                report_on(q.device_handle, format!("writeBuffer: {why}"));
+                return;
+            }
             let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
                 guarded((), || {
                     q.queue
@@ -1734,8 +1783,10 @@ pub extern "C" fn js_webgpu_queue_on_submitted_work_done(queue_handle: Handle) -
         let done: std::sync::Arc<Mutex<bool>> = std::sync::Arc::new(Mutex::new(false));
         let done2 = done.clone();
         let device_handle = match with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
-            q.queue.on_submitted_work_done(move || {
-                *done2.lock() = true;
+            guarded((), || {
+                q.queue.on_submitted_work_done(move || {
+                    *done2.lock() = true;
+                })
             });
             q.device_handle
         }) {
@@ -1755,7 +1806,9 @@ pub extern "C" fn js_webgpu_queue_on_submitted_work_done(queue_handle: Handle) -
                 break;
             }
             let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
-                let _ = d.0.poll(wgpu::PollType::Poll);
+                guarded((), || {
+                    let _ = d.0.poll(wgpu::PollType::Poll);
+                })
             });
             spins += 1;
             if spins > 10_000 {
@@ -1779,7 +1832,9 @@ pub extern "C" fn js_webgpu_queue_on_submitted_work_done(queue_handle: Handle) -
 #[no_mangle]
 pub extern "C" fn js_webgpu_device_poll(device_handle: Handle) {
     let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
-        let _ = d.0.poll(wgpu::PollType::wait_indefinitely());
+        guarded((), || {
+            let _ = d.0.poll(wgpu::PollType::wait_indefinitely());
+        })
     });
 }
 
@@ -1811,8 +1866,9 @@ pub unsafe extern "C" fn js_webgpu_device_push_error_scope(
 ) {
     let filter = read_str(filter_ptr).unwrap_or_else(|| "validation".to_string());
     let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
-        let scope = d.0.push_error_scope(parse_error_filter(&filter));
-        d.1.lock().push(scope);
+        if let Some(scope) = guarded(None, || Some(d.0.push_error_scope(parse_error_filter(&filter)))) {
+            d.1.lock().push(scope);
+        }
     });
 }
 
@@ -1832,7 +1888,7 @@ pub extern "C" fn js_webgpu_device_pop_error_scope(device_handle: Handle) -> *mu
     {
         let outcome: Option<Option<wgpu::Error>> =
             match with_handle::<WGPUDevice, _, _>(device_handle, |d| d.1.lock().pop()) {
-                Some(Some(scope)) => Some(pollster::block_on(scope.pop())),
+                Some(Some(scope)) => Some(guarded(None, || pollster::block_on(scope.pop()))),
                 Some(None) => {
                     promise.reject_string("webgpu popErrorScope: no error scope pushed");
                     return raw;
@@ -2057,12 +2113,13 @@ pub unsafe extern "C" fn js_webgpu_texture_create_view(
     .unwrap_or(0)
 }
 
-/// `texture.destroy()` — as `buffer.destroy()`: bgpu frees the memory
-/// once prior work is done, and a later use is a validation error.
-/// Idempotent.
+/// `texture.destroy()` — as `buffer.destroy()`: bgpu's destroy, then the
+/// handle is freed, and a later use is a validation error. Idempotent.
 #[no_mangle]
 pub extern "C" fn js_webgpu_texture_destroy(texture_handle: Handle) {
     let _ = with_handle::<WGPUTexture, _, _>(texture_handle, |t| guarded((), || t.0.destroy()));
+    let _ = take_handle::<WGPUTexture>(texture_handle);
+    drop_handle(texture_handle);
 }
 
 #[derive(Deserialize, Default)]
@@ -2727,9 +2784,11 @@ pub unsafe extern "C" fn js_webgpu_device_create_render_pipeline_async(
         // another kind goes to the carried scopes, or the device's handler.
         let outcome = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
             create_or_reason(&d.0, || unsafe {
-                let pipeline = build_render_pipeline(&d.0, &desc, layout_ptr, vmod_ptr, fmod_ptr);
-                register_handle(WGPURenderPipeline(pipeline))
+                build_render_pipeline(&d.0, &desc, layout_ptr, vmod_ptr, fmod_ptr)
             })
+            // Registered only once it is known to be good, so a rejected
+            // pipeline leaves no handle behind.
+            .map(|pipeline| register_handle(WGPURenderPipeline(pipeline)))
         });
         match outcome {
             Some(Err(reason)) => {
@@ -2815,16 +2874,16 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline_async(
 
         // As `createRenderPipelineAsync`.
         let outcome = with_handle::<WGPUDevice, _, _>(device_handle, |d| create_or_reason(&d.0, || {
-            let pipeline = d.0.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            d.0.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: desc.label.as_deref(),
                 layout: layout_ptr.map(|p| unsafe { &*p }),
                 module: unsafe { &*module_ptr },
                 entry_point,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
-            });
-            register_handle(WGPUComputePipeline(pipeline))
-        }));
+            })
+        })
+        .map(|pipeline| register_handle(WGPUComputePipeline(pipeline))));
         match outcome {
             Some(Err(reason)) => {
                 promise.reject_string(&format!("webgpu createComputePipelineAsync: {reason}"))
@@ -2958,6 +3017,26 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
         Err(_) => return 0,
     };
 
+    // Every view and the occlusion query set must name a live object:
+    // otherwise the command is refused and the encoder is invalid.
+    let mut named: Vec<(Handle, Kind)> = Vec::new();
+    for att in desc.color_attachments.iter().flatten() {
+        named.push((att.view, Kind::TextureView));
+        if let Some(r) = att.resolve_target {
+            named.push((r, Kind::TextureView));
+        }
+    }
+    if let Some(d) = &desc.depth_stencil_attachment {
+        named.push((d.view, Kind::TextureView));
+    }
+    if let Some(q) = desc.occlusion_query_set {
+        named.push((q, Kind::QuerySet));
+    }
+    if let Some(why) = missing(&named) {
+        refuse_on_encoder(encoder_handle, "beginRenderPass", why);
+        return 0;
+    }
+
     // Resolve all texture-view + query-set handles up front so the
     // wgpu call only sees registry-pinned `&` references.
     let view_ptrs: Vec<Option<(*const wgpu::TextureView, Option<*const wgpu::TextureView>)>> = desc
@@ -2998,12 +3077,8 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
         }
         None => None,
     };
-    let mut occlusion_destroyed = false;
     let occlusion_qs_ptr = match desc.occlusion_query_set {
-        Some(h) => with_handle::<WGPUQuerySet, _, _>(h, |q| {
-            occlusion_destroyed = q.1.load(std::sync::atomic::Ordering::Acquire);
-            &q.0 as *const wgpu::QuerySet
-        }),
+        Some(h) => with_handle::<WGPUQuerySet, _, _>(h, |q| &q.0 as *const wgpu::QuerySet),
         None => None,
     };
 
@@ -3064,10 +3139,6 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
 
     with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
-        if occlusion_destroyed && ce.open(&mut slot, "beginRenderPass").is_some() {
-            ce.invalidate(&mut slot, "beginRenderPass: the occlusion query set is destroyed".into());
-            return 0;
-        }
         let Some(encoder) = ce.take_for_pass(&mut slot, "beginRenderPass") else {
             return 0;
         };
@@ -3213,6 +3284,10 @@ pub extern "C" fn js_webgpu_render_pass_set_vertex_buffer(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot_g = rp.0.lock();
         let Some(pass) = slot_g.as_mut() else { return };
+        if let Some(why) = missing(&[(buffer_handle, Kind::Buffer)]) {
+            refuse_on_encoder(pass.encoder_handle, "setVertexBuffer", why);
+            return;
+        }
         let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
             let off = offset.max(0.0) as u64;
             let sz = size.max(0.0) as u64;
@@ -3238,6 +3313,10 @@ pub unsafe extern "C" fn js_webgpu_render_pass_set_index_buffer(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot_g = rp.0.lock();
         let Some(pass) = slot_g.as_mut() else { return };
+        if let Some(why) = missing(&[(buffer_handle, Kind::Buffer)]) {
+            refuse_on_encoder(pass.encoder_handle, "setIndexBuffer", why);
+            return;
+        }
         let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
             let off = offset.max(0.0) as u64;
             let sz = size.max(0.0) as u64;
@@ -3438,20 +3517,20 @@ pub unsafe extern "C" fn js_webgpu_device_create_query_set(
             ty,
             count: desc.count,
         });
-        register_handle(WGPUQuerySet(qs, std::sync::atomic::AtomicBool::new(false)))
+        register_handle(WGPUQuerySet(qs))
     }))
     .unwrap_or(0)
 }
 
-/// `querySet.destroy()` — the handle stays, as WebGPU's object does; a
-/// later use of it is a validation error and invalidates its encoder.
+/// `querySet.destroy()` — frees the handle; bgpu frees the queries with
+/// the last reference, after the work that writes them. A later use of
+/// the handle is a validation error and invalidates its encoder.
 /// Idempotent.
 #[no_mangle]
 pub extern "C" fn js_webgpu_query_set_destroy(query_set_handle: Handle) {
-    let _ = with_handle::<WGPUQuerySet, _, _>(query_set_handle, |q| {
-        q.1.store(true, std::sync::atomic::Ordering::Release);
-        guarded((), || q.0.destroy());
-    });
+    let _ = with_handle::<WGPUQuerySet, _, _>(query_set_handle, |q| guarded((), || q.0.destroy()));
+    let _ = take_handle::<WGPUQuerySet>(query_set_handle);
+    drop_handle(query_set_handle);
 }
 
 /// `encoder.resolveQuerySet(querySet, firstQuery, queryCount, destination, destinationOffset)`.
@@ -3469,11 +3548,8 @@ pub extern "C" fn js_webgpu_command_encoder_resolve_query_set(
         if ce.open(&mut slot, "resolveQuerySet").is_none() {
             return;
         }
-        let destroyed = with_handle::<WGPUQuerySet, _, _>(query_set, |qs| {
-            qs.1.load(std::sync::atomic::Ordering::Acquire)
-        });
-        if destroyed == Some(true) {
-            ce.invalidate(&mut slot, "resolveQuerySet: the query set is destroyed".into());
+        if let Some(why) = missing(&[(query_set, Kind::QuerySet), (destination, Kind::Buffer)]) {
+            ce.invalidate(&mut slot, format!("resolveQuerySet: {why}"));
             return;
         }
         let Some(encoder) = ce.open(&mut slot, "resolveQuerySet") else { return };
@@ -3574,6 +3650,10 @@ pub unsafe extern "C" fn js_webgpu_queue_write_texture(
         };
 
         let _ = with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
+            if let Some(why) = missing(&[(call.destination.texture, Kind::Texture)]) {
+                report_on(q.device_handle, format!("writeTexture: {why}"));
+                return;
+            }
             let _ = with_handle::<WGPUTexture, _, _>(call.destination.texture, |t| {
                 let origin = call.destination.origin.unwrap_or_default();
                 guarded((), || {
@@ -3655,6 +3735,13 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_copy_buffer_to_texture(
 
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
+        if ce.open(&mut slot, "copyBufferToTexture").is_none() {
+            return;
+        }
+        if let Some(why) = missing(&[(call.source.buffer, Kind::Buffer), (call.destination.texture, Kind::Texture)]) {
+            ce.invalidate(&mut slot, format!("copyBufferToTexture: {why}"));
+            return;
+        }
         let Some(encoder) = ce.open(&mut slot, "copyBufferToTexture") else { return };
         let _ = with_handle::<WGPUBuffer, _, _>(call.source.buffer, |sb| {
             let _ = with_handle::<WGPUTexture, _, _>(call.destination.texture, |dt| {
@@ -3719,6 +3806,13 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_copy_texture_to_buffer(
 
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
+        if ce.open(&mut slot, "copyTextureToBuffer").is_none() {
+            return;
+        }
+        if let Some(why) = missing(&[(call.source.texture, Kind::Texture), (call.destination.buffer, Kind::Buffer)]) {
+            ce.invalidate(&mut slot, format!("copyTextureToBuffer: {why}"));
+            return;
+        }
         let Some(encoder) = ce.open(&mut slot, "copyTextureToBuffer") else { return };
         let _ = with_handle::<WGPUTexture, _, _>(call.source.texture, |st| {
             let _ = with_handle::<WGPUBuffer, _, _>(call.destination.buffer, |db| {
@@ -3783,6 +3877,13 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_copy_texture_to_texture(
 
     let _ = with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
+        if ce.open(&mut slot, "copyTextureToTexture").is_none() {
+            return;
+        }
+        if let Some(why) = missing(&[(call.source.texture, Kind::Texture), (call.destination.texture, Kind::Texture)]) {
+            ce.invalidate(&mut slot, format!("copyTextureToTexture: {why}"));
+            return;
+        }
         let Some(encoder) = ce.open(&mut slot, "copyTextureToTexture") else { return };
         let _ = with_handle::<WGPUTexture, _, _>(call.source.texture, |st| {
             let _ = with_handle::<WGPUTexture, _, _>(call.destination.texture, |dt| {
@@ -4154,10 +4255,24 @@ pub unsafe extern "C" fn js_webgpu_surface_configure(
     };
 
     let _ = with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
+        // Kept as the surface's configuration (for a resize or a rebind)
+        // only if bgpu accepted it: a refused one is reported to the
+        // program's scopes and the previous configuration stays.
         let applied = with_handle::<WGPUDevice, _, _>(cfg.device, |d| {
-            guarded((), || s.surface.configure(&d.0, &config));
+            let scope = d.0.push_error_scope(wgpu::ErrorFilter::Validation);
+            let ran = guarded(false, || {
+                s.surface.configure(&d.0, &config);
+                true
+            });
+            match pollster::block_on(scope.pop()) {
+                Some(error) => {
+                    d.0.report_validation_error(error.to_string());
+                    false
+                }
+                None => ran,
+            }
         })
-        .is_some();
+        .unwrap_or(false);
         if applied {
             *s.config.lock() = Some(config.clone());
             #[cfg(target_os = "windows")]
