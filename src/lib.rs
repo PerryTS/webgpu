@@ -53,7 +53,7 @@
 //! and we look the typed pointer up via [`with_handle`] on the way in.
 
 use perry_ffi::{
-    alloc_buffer, drop_handle, register_handle, spawn_blocking, take_handle, with_handle,
+    drop_handle, register_handle, spawn_blocking, take_handle, with_handle,
     BufferHeader, Handle, JsPromise, JsValue, Promise, StringHeader,
 };
 
@@ -82,9 +82,11 @@ fn alloc_str_value(s: &str) -> JsValue {
     JsValue::from_string_ptr(perry_ffi::alloc_string(s).as_raw())
 }
 
+/// A copy of `bytes` as a JS `Uint8Array`. perry-ffi's bytes values carry
+/// their own tag: re-boxing the cell's pointer as an object (as this did
+/// before) gives JS a plain object with no elements.
 fn alloc_buffer_value(bytes: &[u8]) -> JsValue {
-    let buf = alloc_buffer(bytes);
-    JsValue::from_object_ptr(buf as *mut perry_ffi::ObjectHeader)
+    perry_ffi::bytes::from_slice(perry_ffi::bytes::Brand::Uint8Array, bytes)
 }
 
 /// Reject a promise with `prefix: <serde_json::Error>` and bail.
@@ -107,12 +109,10 @@ pub struct WGPUAdapter(pub Adapter);
 /// The device, and the error scopes pushed on it. bgpu's
 /// `push_error_scope` returns a guard that is popped by value, where
 /// WebGPU pushes and pops by two separate calls; the guards wait here
-/// between the two. bgpu does not export the guard's type by name, so
-/// each is kept as the closure that pops it. bgpu's scopes are per
-/// thread: push and pop run on the JS thread, as do the calls whose
-/// errors they catch.
-pub struct WGPUDevice(pub Device, pub Mutex<Vec<PopScope>>);
-pub type PopScope = Box<dyn FnOnce() -> Option<wgpu::Error> + Send + Sync>;
+/// between the two. bgpu's scopes are per device and per thread: push
+/// and pop run on the JS thread, and the async pipeline calls carry them
+/// to their worker (`carry_error_scopes`).
+pub struct WGPUDevice(pub Device, pub Mutex<Vec<wgpu::ErrorScope>>);
 /// The queue carries its parent device's handle so
 /// `queueOnSubmittedWorkDone` can poll the right device — the spec
 /// semantics ("resolve when all submitted work has finished") need a
@@ -122,7 +122,9 @@ pub struct WGPUQueue {
     pub queue: Queue,
     pub device_handle: Handle,
 }
-pub struct WGPUBuffer(pub Buffer);
+/// The buffer, and the handle of the device that made it, which
+/// `mapAsync` polls: bgpu calls a mapping back from a device poll.
+pub struct WGPUBuffer(pub Buffer, pub Handle);
 pub struct WGPUShaderModule(pub ShaderModule);
 pub struct WGPUBindGroupLayout(pub BindGroupLayout);
 pub struct WGPUPipelineLayout(pub PipelineLayout);
@@ -296,6 +298,12 @@ pub extern "C" fn js_webgpu_adapter_request_device(adapter_handle: Handle) -> *m
 
         match outcome {
             Some(Ok((device, queue))) => {
+                // An error no scope catches is reported as a browser does,
+                // on the console, and the program goes on. Without a
+                // handler bgpu ends the process.
+                device.on_uncaptured_error(std::sync::Arc::new(|error: wgpu::Error| {
+                    eprintln!("webgpu uncaptured error: {error}");
+                }));
                 let dev_h = register_handle(WGPUDevice(device, Mutex::new(Vec::new())));
                 let q_h = register_handle(WGPUQueue {
                     queue,
@@ -389,7 +397,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_buffer(
             usage: wgpu::BufferUsages::from_bits_truncate(desc.usage),
             mapped_at_creation: desc.mapped_at_creation,
         });
-        register_handle(WGPUBuffer(buffer))
+        register_handle(WGPUBuffer(buffer, device_handle))
     }))
     .unwrap_or(0)
 }
@@ -431,45 +439,48 @@ pub extern "C" fn js_webgpu_buffer_map_async(
         let off = offset.max(0.0) as u64;
         let sz = size.max(0.0) as u64;
 
-        // The mapAsync callback fires when device.poll progresses the
-        // queue past the mapping. We park on a `parking_lot::Mutex`
-        // sentinel rather than a tokio channel — wgpu's callback isn't
-        // async-aware and we're already inside spawn_blocking.
+        // bgpu calls the mapping back from the first device poll after
+        // the GPU is done with the buffer. We park on a
+        // `parking_lot::Mutex` sentinel and poll the buffer's device
+        // until it fires.
         let result_slot: std::sync::Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
             std::sync::Arc::new(Mutex::new(None));
         let r2 = result_slot.clone();
 
         // Scope `with_handle` so we drop the borrow before `poll`.
-        let ok = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
+        let device_handle = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
             guarded(false, || {
                 buffer_part(&b.0, off, sz).map_async(map_mode, move |r| {
                     *r2.lock() = Some(r);
                 });
                 true
             })
+            .then_some(b.1)
         })
-        .unwrap_or(false);
+        .flatten();
 
-        if !ok {
+        let Some(device_handle) = device_handle else {
             promise.reject_string("webgpu mapAsync: invalid buffer handle");
             return;
-        }
+        };
 
-        // Spin-poll the device until the callback fires. We don't have
-        // a direct handle on the device here, so the user must call
-        // `device.poll()` (or equivalently, `queue.submit([])` followed
-        // by `queue.onSubmittedWorkDone()`) before awaiting this
-        // promise — which is also the browser pattern. We add a hard
-        // ceiling so a buggy caller can't hang the worker forever.
+        // Poll the device until the callback fires, as the browser's
+        // event loop does, with a hard ceiling so a buffer the GPU
+        // never finishes with can't hang the worker forever.
         let mut spins = 0u32;
         loop {
             if result_slot.lock().is_some() {
                 break;
             }
+            let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+                guarded((), || {
+                    let _ = d.0.poll(wgpu::PollType::Poll);
+                })
+            });
             spins += 1;
             if spins > 10_000 {
                 promise.reject_string(
-                    "webgpu mapAsync: timed out waiting for callback (did you forget to poll the device?)",
+                    "webgpu mapAsync: timed out waiting for the GPU to finish with the buffer",
                 );
                 return;
             }
@@ -498,7 +509,7 @@ pub extern "C" fn js_webgpu_buffer_get_mapped_range(
     buffer_handle: Handle,
     offset: f64,
     size: f64,
-) -> JsValue {
+) -> f64 {
     let off = offset.max(0.0) as u64;
     let sz = size.max(0.0) as u64;
 
@@ -507,10 +518,14 @@ pub extern "C" fn js_webgpu_buffer_get_mapped_range(
     })
     .flatten();
 
-    match bytes {
+    let value = match bytes {
         Some(v) => alloc_buffer_value(&v),
         None => alloc_buffer_value(&[]),
-    }
+    };
+    // A `jsvalue` return travels as a C `double` (perry reads it from the
+    // float register), while perry-ffi's `JsValue` is a `u64`: hand back
+    // its bits as an `f64`.
+    f64::from_bits(value.bits())
 }
 
 /// `buffer.unmap()` — releases the host mapping. After this the host
@@ -1459,8 +1474,7 @@ pub unsafe extern "C" fn js_webgpu_device_push_error_scope(
     let filter = read_str(filter_ptr).unwrap_or_else(|| "validation".to_string());
     let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
         let scope = d.0.push_error_scope(parse_error_filter(&filter));
-        d.1.lock()
-            .push(Box::new(move || pollster::block_on(scope.pop())));
+        d.1.lock().push(scope);
     });
 }
 
@@ -1480,7 +1494,7 @@ pub extern "C" fn js_webgpu_device_pop_error_scope(device_handle: Handle) -> *mu
     {
         let outcome: Option<Option<wgpu::Error>> =
             match with_handle::<WGPUDevice, _, _>(device_handle, |d| d.1.lock().pop()) {
-                Some(Some(pop)) => Some(pop()),
+                Some(Some(scope)) => Some(pollster::block_on(scope.pop())),
                 Some(None) => {
                     promise.reject_string("webgpu popErrorScope: no error scope pushed");
                     return raw;
@@ -2316,8 +2330,16 @@ pub unsafe extern "C" fn js_webgpu_device_create_render_pipeline_async(
         promise.reject_string("webgpu createRenderPipelineAsync: missing descriptor");
         return raw;
     };
+    // The error scopes pushed on the JS thread, carried to the worker, so
+    // they catch the pipeline's errors. Await the pipeline before popping.
+    let Some(carried) =
+        with_handle::<WGPUDevice, _, _>(device_handle, |d| d.0.carry_error_scopes())
+    else {
+        promise.reject_string("webgpu createRenderPipelineAsync: invalid device handle");
+        return raw;
+    };
 
-    spawn_blocking(move || {
+    spawn_blocking(move || carried.run(|| {
         let desc: RenderPipelineDescriptor = match serde_json::from_str(&json) {
             Ok(d) => d,
             Err(e) => {
@@ -2336,8 +2358,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_render_pipeline_async(
             return;
         };
 
-        // bgpu's error scopes belong to the JS thread, so an error made
-        // here, on the worker, is caught by `guarded` and rejects.
+        // Errors go to the carried scopes, or to the device's handler.
         let outcome = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
             guarded(0, || unsafe {
                 let pipeline = build_render_pipeline(&d.0, &desc, layout_ptr, vmod_ptr, fmod_ptr);
@@ -2351,7 +2372,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_render_pipeline_async(
                 promise.reject_string("webgpu createRenderPipelineAsync: invalid device handle")
             }
         }
-    });
+    }));
     raw
 }
 
@@ -2374,8 +2395,16 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline_async(
         promise.reject_string("webgpu createComputePipelineAsync: missing descriptor");
         return raw;
     };
+    // The error scopes pushed on the JS thread, carried to the worker, so
+    // they catch the pipeline's errors. Await the pipeline before popping.
+    let Some(carried) =
+        with_handle::<WGPUDevice, _, _>(device_handle, |d| d.0.carry_error_scopes())
+    else {
+        promise.reject_string("webgpu createComputePipelineAsync: invalid device handle");
+        return raw;
+    };
 
-    spawn_blocking(move || {
+    spawn_blocking(move || carried.run(|| {
         let desc: ComputePipelineDescriptor = match serde_json::from_str(&json) {
             Ok(d) => d,
             Err(e) => {
@@ -2416,7 +2445,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline_async(
         };
         let entry_point = desc.compute.entry_point.as_deref();
 
-        // As `createRenderPipelineAsync`: a worker-thread error rejects.
+        // As `createRenderPipelineAsync`.
         let outcome = with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(0, || {
             let pipeline = d.0.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: desc.label.as_deref(),
@@ -2437,7 +2466,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline_async(
                 )
             }
         }
-    });
+    }));
     raw
 }
 
