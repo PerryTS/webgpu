@@ -86,3 +86,10 @@ windows = { version = "0.58", features = [
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 ndk = "0.9"
+
+[features]
+# bgpu takes its backend from the target: Metal on Apple's systems, Vulkan
+# on Linux and Android, Direct3D 12 on Windows. `vulkan` names Vulkan on
+# any target, so the Vulkan backend can be run on a Mac through MoltenVK
+# (package.json: `cargo_features` for the target).
+vulkan = ["wgpu/vulkan-backend"]
