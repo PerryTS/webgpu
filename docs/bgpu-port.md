@@ -2,13 +2,13 @@
 
 The binding's GPU layer is [bgpu](https://github.com/Bloom-Engine/engine/tree/main/native/bgpu), the Bloom
 engine's own GPU layer, instead of wgpu. bgpu's API follows wgpu 29's names, so `Cargo.toml` imports it under the
-name `wgpu` (`wgpu = { package = "bgpu", … }`), and the port reads as a diff of API differences, not renames.
+name `wgpu` (`wgpu = { package = "bgpu", version = "0.1.0-alpha.2" }`, from crates.io), and the port reads as a diff of API differences, not renames.
 The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engine), sections 6 to 8. Its two
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
 
-**Verified** on Metal through bgpu main `2c9828ca` with perry `2627420ce1` (macOS, Apple silicon). Each
-headless example prints PASS:
+**Verified** on Metal through bgpu `0.1.0-alpha.2` with perry `430926693d` (macOS, Apple silicon). Every
+device runs with bgpu's full WebGPU validation (`Validation::Full`). Each headless example prints PASS:
 - `examples/compute-readback`: a compute pass, a copy, a `MAP_READ` readback, a buffer mapped at
   creation;
 - `examples/error-scopes`: scopes on the JS thread and carried to an async pipeline's worker, misuse as a
@@ -25,19 +25,31 @@ headless example prints PASS:
   shader, and the depth is kept; the same pass with the depth writable is a validation error;
 - `examples/destroy`: a destroyed buffer or texture used afterwards is a validation error, and a command buffer
   recorded before the destroy and submitted after it is refused, so nothing of it runs; a destroyed query set
-  resolved, or counted into by a render pass, is a validation error.
+  resolved, or counted into by a render pass, is a validation error;
+- `examples/features`: on a device without the features, a BC texture, a `depth32float-stencil8` texture, a
+  timestamp query set and an `unclippedDepth` pipeline are each a validation error naming the feature; a name that
+  is no format or no feature is an error; all 42 core formats make a texture, and so do all BC and ASTC formats on
+  a device that asks for their feature.
 
-They are built with `PERRY_FACTS_FAMILY_LINK=0` for now (PerryTS/perry#16897). `examples/triangle-macos` drew
-on bgpu `c8cb3654` with perry 0.5.1663; with perry `2627420ce1` it stops at `perry/ui.onFrame`, which that perry
-reports as not implemented.
+And in a window:
+- `examples/triangle-macos` draws the triangle;
+- `examples/surface-configure` prints PASS: a format the window does not offer is a validation error naming the
+  ones it does, the surface then gives no frame, and configured with its preferred format it draws.
+
+They are built with `PERRY_FACTS_FAMILY_LINK=0` for now (PerryTS/perry#16897).
+
+perry builds and links every library `panic=abort`, so the binding's `catch_unwind` guards catch nothing under
+perry: a panic in bgpu ends the program. Under `Validation::Full` bgpu reports misuse as validation errors
+instead; any panic left is a bgpu bug to report.
 
 Not built yet for any other target. bgpu picks Vulkan on Linux and Android and Direct3D 12 on Windows, and the
 binding's Windows surface code (the reparent rebind) has not been tried with them.
 
-**Status of the gaps below** (bgpu main `2c9828ca`): 7 (`destroy()`) closed (#483, #484); 9 (owned passes) closed (#476, #478, #481); 10 (read-only
+**Status of the gaps below** (bgpu `0.1.0-alpha.2`): 7 (`destroy()`) closed (#483, #484); 9 (owned passes) closed (#476, #478, #481); 10 (read-only
 depth/stencil) closed (#471, #472, #474); 5 (blend constant) closed (#469, #470); 4 (occlusion queries) closed (#467); 6 (stencil) closed (#465); 3 (render pipeline layouts) closed (#464); 8 (MSAA resolve) closed (#462); 1 closed apart from `map_async` waiting for all submitted
 work (engine #457); 2 closed (#458, #459: per-device scopes and handler, device loss, `ErrorScope` exported,
-scopes carried to workers); 11 mostly closed (#461, #484 for a failed pipeline; still panicking: missing features, surface configuration). The rest are open. The table below is as first written,
+scopes carried to workers); 11 closed (#461; #484 a failed pipeline, #485 missing features, #486 surface configuration, #488 format tables,
+#490 and #492 texture creation and uncaught errors under `Validation::Full`). The rest are open. The table below is as first written,
 against bgpu main `212f248c`.
 
 ## Every wgpu call, against bgpu

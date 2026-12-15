@@ -4119,7 +4119,19 @@ pub unsafe extern "C" fn js_webgpu_surface_configure(
     };
     let cfg: CanvasConfig = match serde_json::from_str(&json) {
         Ok(c) => c,
-        Err(_) => return,
+        Err(e) => {
+            // A configuration that cannot be read (a format that is no
+            // texture format, say) is a validation error on its device,
+            // and the surface is left as it was.
+            let device = serde_json::from_str::<serde_json::Value>(&json)
+                .ok()
+                .and_then(|v| v.get("device").and_then(serde_json::Value::as_i64));
+            match device {
+                Some(device) => report_on(device, format!("configure: {e}")),
+                None => eprintln!("webgpu: configure: {e}"),
+            }
+            return;
+        }
     };
 
     let config = wgpu::SurfaceConfiguration {

@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-surface-configure",
+  "private": true,
+  "version": "0.0.0",
+  "description": "On-screen WebGPU surface configuration: a format the window does not offer is a validation error.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}
