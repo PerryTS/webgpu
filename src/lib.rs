@@ -558,7 +558,7 @@ pub extern "C" fn js_webgpu_buffer_get_mapped_range(
     };
     // A `jsvalue` return travels as a C `double` (perry reads it from the
     // float register), while perry-ffi's `JsValue` is a `u64`: hand back
-    // its bits as an `f64`.
+    // its bits as an `f64` (PerryTS/perry#16895).
     f64::from_bits(value.bits())
 }
 

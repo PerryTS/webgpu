@@ -7,7 +7,7 @@
 // Build with PERRY_FACTS_FAMILY_LINK=0 for now: this program never makes a
 // typed array itself (only getMappedRange does, natively), so perry's
 // whole-program analysis leaves the typed-array runtime out and the call
-// aborts.
+// aborts (PerryTS/perry#16897).
 import {
   GPUBufferUsage,
   requestAdapter,
@@ -98,8 +98,8 @@ const rp = deviceCreateRenderPipeline(device, {
 devicePushErrorScope(device, "validation");
 const unused = renderPipelineGetBindGroupLayout(rp, 1);
 check("render getBindGroupLayout(1), unused", await devicePopErrorScope(device), false);
-// Compared as a number: perry currently reads a native i64 return as
-// falsy even when it is not 0.
+// Compared as a number: after a top-level await, perry reads a native i64
+// return as falsy even when it is not 0 (PerryTS/perry#16896).
 const hasLayout = (unused as number) !== 0;
 if (!hasLayout) failed++;
 console.log(`${hasLayout ? "ok  " : "FAIL"} render getBindGroupLayout(1): ${hasLayout ? "a layout" : "no layout"}`);
