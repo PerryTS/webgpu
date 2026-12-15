@@ -430,6 +430,11 @@ pub extern "C" fn js_webgpu_adapter_request_device(adapter_handle: Handle) -> *m
                 device.on_uncaptured_error(std::sync::Arc::new(|error: wgpu::Error| {
                     eprintln!("webgpu uncaptured error: {error}");
                 }));
+                // WebGPU's rules in full, including the ones bgpu's own
+                // renderer skips for speed (a texture drawn to and bound
+                // in one pass): each is a validation error, and a command
+                // buffer with one is refused at submit (engine #482).
+                device.set_validation(wgpu::Validation::Full);
                 let dev_h = register_handle(WGPUDevice(device, Mutex::new(Vec::new())));
                 let q_h = register_handle(WGPUQueue {
                     queue,
