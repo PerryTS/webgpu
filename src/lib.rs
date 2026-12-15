@@ -179,6 +179,8 @@ type DepthRecording = (
     wgpu::LoadOp<f32>,
     wgpu::StoreOp,
     Option<(wgpu::LoadOp<u32>, wgpu::StoreOp)>,
+    // `depthReadOnly`, `stencilReadOnly`.
+    (bool, bool),
 );
 
 enum RenderCommand {
@@ -2724,7 +2726,13 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
             } else {
                 None
             };
-            Some((unsafe { (*vp).clone() }, load, store, stencil))
+            Some((
+                unsafe { (*vp).clone() },
+                load,
+                store,
+                stencil,
+                (d.depth_read_only, d.stencil_read_only),
+            ))
         }
         _ => None,
     };
@@ -3032,12 +3040,18 @@ pub extern "C" fn js_webgpu_render_pass_end(pass_handle: Handle) {
             let depth = rec
                 .depth
                 .as_ref()
-                .map(|(view, load, store, stencil)| {
-                    let target = wgpu::DepthTarget::new(view, *load, *store);
-                    match stencil {
-                        Some((sl, ss)) => target.with_stencil(*sl, *ss),
-                        None => target,
+                .map(|(view, load, store, stencil, (depth_ro, stencil_ro))| {
+                    let mut target = wgpu::DepthTarget::new(view, *load, *store);
+                    if let Some((sl, ss)) = stencil {
+                        target = target.with_stencil(*sl, *ss);
                     }
+                    if *depth_ro {
+                        target = target.read_only_depth();
+                    }
+                    if *stencil_ro {
+                        target = target.read_only_stencil();
+                    }
+                    target
                 });
             let targets = wgpu::RenderTargets {
                 label: rec.label.as_deref(),
