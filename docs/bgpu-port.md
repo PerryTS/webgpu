@@ -7,7 +7,7 @@ The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engin
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
 
-**Verified** on Metal through bgpu main `16f8f65d` (macOS, Apple silicon):
+**Verified** on Metal through bgpu main `e87c2a3c` (macOS, Apple silicon):
 
 - `examples/triangle-macos` draws the triangle;
 - `examples/compute-readback` prints PASS: a compute pass, a copy, a `MAP_READ` readback, a buffer mapped at
@@ -21,10 +21,12 @@ against bgpu itself.
 - `examples/occlusion-query` prints PASS: four occlusion queries, hidden, in front, empty and uncovered, resolved
   and read back as 0, non-zero, 0, non-zero.
 
+`examples/blend-constant` fails on Metal for now: bgpu has no Metal mapping for the `constant` blend factor.
+
 Not built yet for any other target. bgpu picks Vulkan on Linux and Android and Direct3D 12 on Windows, and the
 binding's Windows surface code (the reparent rebind) has not been tried with them.
 
-**Status of the gaps below** (bgpu main `16f8f65d`): 4 (occlusion queries) closed (#467); 6 (stencil) closed (#465); 3 (render pipeline layouts) closed (#464); 8 (MSAA resolve) closed (#462); 1 closed apart from `map_async` waiting for all submitted
+**Status of the gaps below** (bgpu main `e87c2a3c`): 5 (blend constant) closed apart from the `constant` blend factors on Metal (#469); 4 (occlusion queries) closed (#467); 6 (stencil) closed (#465); 3 (render pipeline layouts) closed (#464); 8 (MSAA resolve) closed (#462); 1 closed apart from `map_async` waiting for all submitted
 work (engine #457); 2 closed (#458, #459: per-device scopes and handler, device loss, `ErrorScope` exported,
 scopes carried to workers); 11 mostly closed (#461; still panicking: drawing with a failed pipeline, missing
 features, surface configuration). The rest are open. The table below is as first written,
@@ -55,7 +57,7 @@ The 69 exported `js_webgpu_*` functions, grouped. "Same" means the call exists i
 | `command_encoder_begin_compute_pass`, `compute_pass_set_pipeline`, `…_set_bind_group`, `…_set_bind_group_dyn`, `…_dispatch_workgroups`, `…_end` | `CommandEncoder::begin_compute_pass` + `ComputePass::forget_lifetime`, the pass's calls | The calls are the same. **No `forget_lifetime`** (gap 8): the binding records the pass and replays it into a bgpu pass at `end`. |
 | `command_encoder_begin_render_pass`, `render_pass_end` | `CommandEncoder::begin_render_pass(&RenderPassDescriptor)` + `forget_lifetime` | **bgpu's own shape:** `begin_render(&RenderTargets)` with `ColorTarget` / `DepthTarget`. Recorded and replayed as for compute. `resolveTarget` maps to `ColorTarget::with_resolve_target` (engine #462). `stencilLoadOp` / `stencilStoreOp` map to `DepthTarget::with_stencil` (engine #465). **Missing from `RenderTargets`:** read-only depth/stencil (gap 10). `occlusionQuerySet` maps to `begin_render_occluded` (engine #467). |
 | `render_pass_set_pipeline`, `…_set_bind_group`, `…_set_bind_group_dyn`, `…_set_vertex_buffer`, `…_set_index_buffer`, `…_draw`, `…_draw_indexed`, `…_set_viewport`, `…_set_scissor_rect` | `RenderPass::*` | Same. |
-| `render_pass_set_blend_constant` | `RenderPass::set_blend_constant` | **Missing** (gap 5). Ignored; says so once. |
+| `render_pass_set_blend_constant` | `RenderPass::set_blend_constant` | Same (engine #469). Recorded and replayed with the pass. **Metal has no `constant` blend factor yet**, so a pipeline that uses one fails (reported to bgpu). |
 | `render_pass_set_stencil_reference` | `RenderPass::set_stencil_reference` | Same (engine #465). Recorded and replayed with the pass. |
 | `render_pass_begin_occlusion_query`, `…_end_occlusion_query` | `RenderPass::{begin,end}_occlusion_query` | Same (engine #467). Recorded and replayed with the pass. Metal and D3D12 give 0 or non-zero, Vulkan a count. |
 | `device_create_query_set`, `query_set_destroy`, `command_encoder_resolve_query_set` | `Device::create_query_set`, `CommandEncoder::resolve_query_set` | Same, occlusion included since engine #467. |
@@ -80,7 +82,7 @@ Numbered as RFC 0004 section 6 orders them. None of these is patched in the engi
 4. **Occlusion queries:** the query type on Metal, and `begin/end_occlusion_query` plus the pass's query set.
    *Closed by engine #467.*
    (RFC 6.7, 8)
-5. **`set_blend_constant`.** (RFC 6.7, 8)
+5. **`set_blend_constant`.** (RFC 6.7, 8) *Closed by engine #469, apart from the `constant` blend factors on Metal.*
 6. **Stencil on Metal:** pipelines with stencil state, stencil load/store in `DepthTarget`,
    `set_stencil_reference`. (RFC 6.7, 8) *Closed by engine #465.*
 7. **`destroy()` on buffers and textures.** (RFC 6.7)
@@ -102,7 +104,7 @@ Numbered as RFC 0004 section 6 orders them. None of these is patched in the engi
 - **Panics.** Every call that reaches bgpu runs inside `guarded`: a panic is caught at the FFI boundary (its
   message is printed), and a creating call returns `0`, the invalid handle. Without it, a panic unwinding out of
   an `extern "C"` function aborts the process.
-- **Missing calls** (blend constant, the missing
-  render-pass fields) print one line naming the call, once per process, and do nothing.
+- **Read-only depth/stencil** (gap 10): `depthReadOnly` / `stencilReadOnly` are parsed, and an attachment without
+  ops is loaded and stored, so it behaves as a writable one until bgpu has read-only attachments.
 - **Passes** record their commands and replay them at `end`, in order, since WebGPU locks the encoder while a
   pass is open.

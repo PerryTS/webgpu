@@ -191,6 +191,7 @@ enum RenderCommand {
     SetViewport([f32; 6]),
     SetScissorRect(u32, u32, u32, u32),
     SetStencilReference(u32),
+    SetBlendConstant(wgpu::Color),
     BeginOcclusionQuery(u32),
     EndOcclusionQuery,
 }
@@ -237,17 +238,7 @@ fn create_or_reason(
     }
 }
 
-/// Says once per process that a WebGPU call has no bgpu counterpart yet,
-/// and does nothing. The calls are the gaps listed in RFC 0004 sections 6
-/// and 8 (docs/rfc/0004-bgpu.md in Bloom-Engine/engine).
-fn not_in_bgpu(call: &'static str) {
-    static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock();
-    if !said.contains(&call) {
-        said.push(call);
-        eprintln!("webgpu {call}: not available on bgpu yet; ignored");
-    }
-}
+
 pub struct WGPUCommandBuffer(pub Mutex<Option<CommandBuffer>>);
 pub struct WGPUTexture(pub wgpu::Texture);
 pub struct WGPUTextureView(pub wgpu::TextureView);
@@ -2972,8 +2963,9 @@ pub extern "C" fn js_webgpu_render_pass_set_blend_constant(
     a: f64,
 ) {
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
-        let _ = (rp, r, g, b, a);
-        not_in_bgpu("setBlendConstant");
+        let mut slot = rp.0.lock();
+        let Some(pass) = slot.as_mut() else { return };
+        pass.commands.push(RenderCommand::SetBlendConstant(wgpu::Color { r, g, b, a }));
     });
 }
 
@@ -3082,6 +3074,7 @@ pub extern "C" fn js_webgpu_render_pass_end(pass_handle: Handle) {
                     RenderCommand::SetStencilReference(reference) => {
                         pass.set_stencil_reference(*reference)
                     }
+                    RenderCommand::SetBlendConstant(colour) => pass.set_blend_constant(*colour),
                     RenderCommand::BeginOcclusionQuery(index) => pass.begin_occlusion_query(*index),
                     RenderCommand::EndOcclusionQuery => pass.end_occlusion_query(),
                 }

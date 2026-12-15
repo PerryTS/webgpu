@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-blend-constant",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU blend constant: set in one pass, back to 0 in the next.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}
