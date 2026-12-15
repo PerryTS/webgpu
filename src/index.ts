@@ -321,6 +321,9 @@ export interface GPUPipelineLayoutDescriptor {
  */
 export type GPUBindGroupResource =
   | GPUBufferBinding
+  | GPUSampler
+  | GPUTextureView
+  | GPUBuffer
   | { sampler: GPUSampler }
   | { textureView: GPUTextureView };
 

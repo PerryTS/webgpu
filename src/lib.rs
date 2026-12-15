@@ -1007,14 +1007,12 @@ struct BindGroupEntry {
     resource: BindGroupResource,
 }
 
-/// Wire format for `GPUBindGroupEntry.resource`. The spec's TS shape
-/// is a *union* without a tag — `GPUBufferBinding` is an object with
-/// a `buffer` field, a `GPUSampler` is a bare number, a
-/// `GPUTextureView` is a bare number too. JSON can't distinguish bare
-/// samplers from bare texture views, so the binding wraps each in a
-/// single-key object on the way across the FFI: `{buffer:n, …}`,
-/// `{sampler:n}`, or `{textureView:n}`. `serde(untagged)` then decides
-/// which variant by which key is present.
+/// Wire format for `GPUBindGroupEntry.resource`. The spec's shape is a
+/// union without a tag: a `GPUBufferBinding` (`{buffer, offset?,
+/// size?}`), or a bare `GPUSampler`, `GPUTextureView` or `GPUBuffer`,
+/// which cross the FFI as bare handles. The handle registry knows which
+/// type a handle is, so a bare handle is resolved by that. The wrapped
+/// forms `{sampler}` and `{textureView}` are accepted too.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum BindGroupResource {
@@ -1024,6 +1022,7 @@ enum BindGroupResource {
         #[serde(rename = "textureView")]
         texture_view: i64,
     },
+    Bare(i64),
 }
 
 #[derive(Deserialize)]
@@ -1038,10 +1037,11 @@ struct BindGroupBufferBinding {
 }
 
 /// `device.createBindGroup(descriptor) -> GPUBindGroup` — synchronous.
-/// Supports the spec's three resource forms: `GPUBufferBinding`
-/// (`{buffer, offset?, size?}`), `GPUSampler` (`{sampler}`), and
-/// `GPUTextureView` (`{textureView}`). External textures are deferred
-/// until the canvas integration crate exposes them.
+/// Resources: a `GPUBufferBinding`, or a `GPUSampler`, `GPUTextureView`
+/// or `GPUBuffer` (see [`BindGroupResource`]). External textures are
+/// deferred until the canvas integration crate exposes them. A
+/// descriptor that cannot be read, or names no such object, is a
+/// validation error and gives no bind group (`0`).
 ///
 /// # Safety
 ///
@@ -1051,12 +1051,18 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group(
     device_handle: Handle,
     descriptor_ptr: *const StringHeader,
 ) -> Handle {
+    let invalid = |why: String| -> Handle {
+        let _ = with_handle::<WGPUDevice, _, _>(device_handle, |d| {
+            d.0.report_validation_error(format!("createBindGroup: {why}"))
+        });
+        0
+    };
     let Some(json) = read_str(descriptor_ptr) else {
-        return 0;
+        return invalid("no descriptor".into());
     };
     let desc: BindGroupDescriptor = match serde_json::from_str(&json) {
         Ok(d) => d,
-        Err(_) => return 0,
+        Err(e) => return invalid(format!("the descriptor cannot be read: {e}")),
     };
 
     // Resolve the layout pointer first (lifetime-pinned by registry).
@@ -1064,7 +1070,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group(
         &bgl.0 as *const BindGroupLayout
     }) {
         Some(p) => p,
-        None => return 0,
+        None => return invalid("the layout is not a GPUBindGroupLayout".into()),
     };
 
     // Resolve each entry's pointer up front. Pointer-based here
@@ -1093,7 +1099,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group(
             BindGroupResource::Buffer(b) => {
                 let bp = with_handle::<WGPUBuffer, _, _>(b.buffer, |bb| &bb.0 as *const Buffer);
                 let Some(bp) = bp else {
-                    return 0;
+                    return invalid(format!("entry {}: not a GPUBuffer", e.binding));
                 };
                 resolved.push(ResolvedEntry::Buffer {
                     binding: e.binding,
@@ -1106,7 +1112,9 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group(
                 let sp = with_handle::<WGPUSampler, _, _>(*sampler, |s| {
                     &s.0 as *const wgpu::Sampler
                 });
-                let Some(sp) = sp else { return 0 };
+                let Some(sp) = sp else {
+                    return invalid(format!("entry {}: not a GPUSampler", e.binding));
+                };
                 resolved.push(ResolvedEntry::Sampler {
                     binding: e.binding,
                     sampler_ptr: sp,
@@ -1116,11 +1124,35 @@ pub unsafe extern "C" fn js_webgpu_device_create_bind_group(
                 let vp = with_handle::<WGPUTextureView, _, _>(*texture_view, |v| {
                     &v.0 as *const wgpu::TextureView
                 });
-                let Some(vp) = vp else { return 0 };
+                let Some(vp) = vp else {
+                    return invalid(format!("entry {}: not a GPUTextureView", e.binding));
+                };
                 resolved.push(ResolvedEntry::TextureView {
                     binding: e.binding,
                     view_ptr: vp,
                 });
+            }
+            BindGroupResource::Bare(h) => {
+                let binding = e.binding;
+                let entry = if let Some(view_ptr) =
+                    with_handle::<WGPUTextureView, _, _>(*h, |v| &v.0 as *const wgpu::TextureView)
+                {
+                    ResolvedEntry::TextureView { binding, view_ptr }
+                } else if let Some(sampler_ptr) =
+                    with_handle::<WGPUSampler, _, _>(*h, |s| &s.0 as *const wgpu::Sampler)
+                {
+                    ResolvedEntry::Sampler { binding, sampler_ptr }
+                } else if let Some(buffer_ptr) =
+                    with_handle::<WGPUBuffer, _, _>(*h, |b| &b.0 as *const Buffer)
+                {
+                    // A bare GPUBuffer is the whole buffer.
+                    ResolvedEntry::Buffer { binding, buffer_ptr, offset: 0, size: 0 }
+                } else {
+                    return invalid(format!(
+                        "entry {binding}: not a GPUSampler, GPUTextureView or GPUBuffer"
+                    ));
+                };
+                resolved.push(entry);
             }
         }
     }

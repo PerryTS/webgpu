@@ -21,6 +21,12 @@ import {
   bufferGetMappedRange,
   deviceCreateRenderPipeline,
   renderPipelineGetBindGroupLayout,
+  deviceCreateBindGroup,
+  deviceCreateCommandEncoder,
+  commandEncoderBeginComputePass,
+  computePassEnd,
+  commandEncoderCopyBufferToBuffer,
+  commandEncoderFinish,
 } from "@perryts/webgpu";
 
 const adapter = await requestAdapter();
@@ -106,6 +112,39 @@ console.log(`${hasLayout ? "ok  " : "FAIL"} render getBindGroupLayout(1): ${hasL
 devicePushErrorScope(device, "validation");
 renderPipelineGetBindGroupLayout(rp, 4);
 check("render getBindGroupLayout(4), past the limit", await devicePopErrorScope(device), true);
+
+// 4b'. A bind group whose resource is no GPU object is a validation error.
+devicePushErrorScope(device, "validation");
+deviceCreateBindGroup(device, {
+  layout: renderPipelineGetBindGroupLayout(rp, 0),
+  entries: [{ binding: 0, resource: 987654 as any }],
+});
+check("bind group with no such resource", await devicePopErrorScope(device), true);
+
+// 4c. WebGPU locks the encoder while a pass is open: a copy on it then
+//     is a validation error, and the encoder is invalid from then on, so
+//     its finish is one too and gives no command buffer.
+const src = deviceCreateBuffer(device, { size: 16, usage: GPUBufferUsage.COPY_SRC });
+const dst = deviceCreateBuffer(device, { size: 16, usage: GPUBufferUsage.COPY_DST });
+const locked = deviceCreateCommandEncoder(device);
+const open = commandEncoderBeginComputePass(locked);
+devicePushErrorScope(device, "validation");
+commandEncoderCopyBufferToBuffer(locked, src, 0, dst, 0, 16);
+check("copy on a locked encoder", await devicePopErrorScope(device), true);
+computePassEnd(open);
+devicePushErrorScope(device, "validation");
+const finished = commandEncoderFinish(locked);
+check("finish after the encoder was misused", await devicePopErrorScope(device), true);
+if ((finished as unknown as number) !== 0) failed++;
+
+// 4d. The same calls in order are fine.
+const fine = deviceCreateCommandEncoder(device);
+devicePushErrorScope(device, "validation");
+computePassEnd(commandEncoderBeginComputePass(fine));
+commandEncoderCopyBufferToBuffer(fine, src, 0, dst, 0, 16);
+const buffer = commandEncoderFinish(fine);
+check("pass, then copy, then finish", await devicePopErrorScope(device), false);
+if ((buffer as unknown as number) === 0) failed++;
 
 // 5. An error no scope catches: reported on the console, and we go on.
 deviceCreateComputePipeline(device, { layout: "auto", compute: { module: bad } });

@@ -7,25 +7,32 @@ The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engin
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
 
-**Verified** on Metal through bgpu main `c8cb3654` (macOS, Apple silicon):
-
-- `examples/triangle-macos` draws the triangle;
-- `examples/compute-readback` prints PASS: a compute pass, a copy, a `MAP_READ` readback, a buffer mapped at
+**Verified** on Metal through bgpu main `69fa8d33` with perry `2627420ce1` (macOS, Apple silicon). Each
+headless example prints PASS:
+- `examples/compute-readback`: a compute pass, a copy, a `MAP_READ` readback, a buffer mapped at
   creation;
-- `examples/error-scopes` prints PASS: scopes on the JS thread and carried to an async pipeline's worker, misuse
-  as a validation error, an uncaptured error reported while the program goes on.
-- `examples/msaa-resolve` prints PASS: a 4-sample triangle resolved through `resolveTarget` and read back, with
+- `examples/error-scopes`: scopes on the JS thread and carried to an async pipeline's worker, misuse as a
+  validation error, a call on a locked encoder and the failed finish after it, an uncaptured error reported while
+  the program goes on;
+- `examples/msaa-resolve`: a 4-sample triangle resolved through `resolveTarget` and read back, with
   blended pixels along its edges, its colour bound through the pipeline's own layout;
-- `examples/stencil-mask` prints PASS: a stencil written and stored in one pass, loaded in the next, and drawn
+- `examples/stencil-mask`: a stencil written and stored in one pass, loaded in the next, and drawn
   through with a stencil reference;
-- `examples/occlusion-query` prints PASS: four occlusion queries, hidden, in front, empty and uncovered, resolved
-  and read back as 0, non-zero, 0, non-zero.
-- `examples/blend-constant` prints PASS: blending by a constant set in one pass, and by 0 in the next.
+- `examples/occlusion-query`: four occlusion queries, hidden, in front, empty and uncovered, resolved and read
+  back as 0, non-zero, 0, non-zero;
+- `examples/blend-constant`: blending by a constant set in one pass, and by 0 in the next;
+- `examples/read-only-depth`: a pass tests against a read-only depth target and reads the same texture in its
+  shader, and the depth is kept; the same pass with the depth writable is a validation error.
+
+They are built with `PERRY_FACTS_FAMILY_LINK=0` for now (PerryTS/perry#16897). `examples/triangle-macos` drew
+on bgpu `c8cb3654` with perry 0.5.1663; with perry `2627420ce1` it stops at `perry/ui.onFrame`, which that perry
+reports as not implemented.
 
 Not built yet for any other target. bgpu picks Vulkan on Linux and Android and Direct3D 12 on Windows, and the
 binding's Windows surface code (the reparent rebind) has not been tried with them.
 
-**Status of the gaps below** (bgpu main `c8cb3654`): 5 (blend constant) closed (#469, #470); 4 (occlusion queries) closed (#467); 6 (stencil) closed (#465); 3 (render pipeline layouts) closed (#464); 8 (MSAA resolve) closed (#462); 1 closed apart from `map_async` waiting for all submitted
+**Status of the gaps below** (bgpu main `69fa8d33`): 9 (owned passes) closed (#476, #478, #481); 10 (read-only
+depth/stencil) closed (#471, #472, #474); 5 (blend constant) closed (#469, #470); 4 (occlusion queries) closed (#467); 6 (stencil) closed (#465); 3 (render pipeline layouts) closed (#464); 8 (MSAA resolve) closed (#462); 1 closed apart from `map_async` waiting for all submitted
 work (engine #457); 2 closed (#458, #459: per-device scopes and handler, device loss, `ErrorScope` exported,
 scopes carried to workers); 11 mostly closed (#461; still panicking: drawing with a failed pipeline, missing
 features, surface configuration). The rest are open. The table below is as first written,
