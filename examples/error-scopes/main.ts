@@ -2,6 +2,11 @@
 // came back. Exercises error scopes on the JS thread, scopes carried to
 // an async pipeline's worker, misuse reported as a validation error, and
 // an error no scope catches (reported on the console; the program goes on).
+//
+// Build with PERRY_FACTS_FAMILY_LINK=0 for now: this program never makes a
+// typed array itself (only getMappedRange does, natively), so perry's
+// whole-program analysis leaves the typed-array runtime out and the call
+// aborts.
 import {
   GPUBufferUsage,
   requestAdapter,

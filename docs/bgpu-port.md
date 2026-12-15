@@ -7,10 +7,22 @@ The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engin
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
 
-**Verified:** `examples/triangle-macos` draws on Metal through bgpu (macOS, Apple silicon). Not built yet for
-any other target. bgpu picks Vulkan on Linux and Android and Direct3D 12 on Windows, and the binding's Windows
-surface code (the reparent rebind) has not been tried with them. The compute path (passes, mapping, readback) has
-no example and has not been run on a device.
+**Verified** on Metal through bgpu main `c16f4cbd` (macOS, Apple silicon):
+
+- `examples/triangle-macos` draws the triangle;
+- `examples/compute-readback` prints PASS: a compute pass, a copy, a `MAP_READ` readback, a buffer mapped at
+  creation;
+- `examples/error-scopes` prints PASS: scopes on the JS thread and carried to an async pipeline's worker, misuse
+  as a validation error, an uncaptured error reported while the program goes on.
+
+Not built yet for any other target. bgpu picks Vulkan on Linux and Android and Direct3D 12 on Windows, and the
+binding's Windows surface code (the reparent rebind) has not been tried with them.
+
+**Status of the gaps below** (bgpu main `c16f4cbd`): 1 closed apart from `map_async` waiting for all submitted
+work (engine #457); 2 closed (#458, #459: per-device scopes and handler, device loss, `ErrorScope` exported,
+scopes carried to workers); 11 mostly closed (#461; still panicking: drawing with a failed pipeline, missing
+features, surface configuration). The rest are open, next MSAA resolve. The table below is as first written,
+against bgpu main `212f248c`.
 
 ## Every wgpu call, against bgpu
 
@@ -76,6 +88,10 @@ Numbered as RFC 0004 section 6 orders them. None of these is patched in the engi
 
 ## What the binding does meanwhile
 
+- **Uncaptured errors** go to a handler on each device that reports them on the console, as a browser does.
+- **Async pipelines** carry the caller's error scopes to their worker. As in bgpu, the promise must settle
+  before the scope is popped. Unlike the spec, an invalid pipeline still resolves rather than rejecting with
+  a `GPUPipelineError`.
 - **Panics.** Every call that reaches bgpu runs inside `guarded`: a panic is caught at the FFI boundary (its
   message is printed), and a creating call returns `0`, the invalid handle. Without it, a panic unwinding out of
   an `extern "C"` function aborts the process.
