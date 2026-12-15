@@ -117,9 +117,14 @@ pub struct WGPUDevice(pub Device, pub Mutex<Vec<wgpu::ErrorScope>>, pub std::syn
 /// `device.lost`: why the device was lost, once it is, and the promises
 /// waiting to hear it.
 #[derive(Default)]
-pub struct Lost {
-    info: Mutex<Option<String>>,
-    waiting: Mutex<Vec<JsPromise>>,
+pub struct Lost(Mutex<LostState>);
+
+/// One lock for both, so a `deviceLost` call cannot check before the loss
+/// and wait after it: `tell` runs on whichever thread polls the device.
+#[derive(Default)]
+struct LostState {
+    info: Option<String>,
+    waiting: Vec<JsPromise>,
 }
 
 impl Lost {
@@ -134,8 +139,12 @@ impl Lost {
             "{{\"reason\":\"{reason}\",\"message\":{}}}",
             serde_json::to_string(&message).unwrap_or_else(|_| "\"\"".into())
         );
-        *self.info.lock() = Some(json.clone());
-        for promise in self.waiting.lock().drain(..) {
+        let waiting = {
+            let mut state = self.0.lock();
+            state.info = Some(json.clone());
+            std::mem::take(&mut state.waiting)
+        };
+        for promise in waiting {
             let json = json.clone();
             promise.resolve_with(move || alloc_str_value(&json));
         }
@@ -582,8 +591,12 @@ pub extern "C" fn js_webgpu_adapter_drop(adapter_handle: Handle) {
     drop_handle(adapter_handle);
 }
 
-/// `device.destroy()` — releases the device and its queue. Mirrors
-/// `GPUDevice.destroy()` from the spec. Idempotent.
+/// `device.destroy()` — bgpu's `Device::destroy`: submitted work
+/// finishes, the device is lost with reason "destroyed", and what that work
+/// held is freed. The handle stays: later calls on the device must do
+/// nothing, without errors, and `deviceLost` must still answer. So the small
+/// wrapper lives as long as the process, like every object perry has no
+/// collector hook for. Idempotent.
 #[no_mangle]
 pub extern "C" fn js_webgpu_device_destroy(device_handle: Handle) {
     // bgpu waits for submitted work, loses the device ("destroyed"), and
@@ -603,10 +616,13 @@ pub extern "C" fn js_webgpu_device_lost(device_handle: Handle) -> *mut Promise {
     let lost = with_handle::<WGPUDevice, _, _>(device_handle, |d| d.2.clone());
     match lost {
         Some(lost) => {
-            let known = lost.info.lock().clone();
-            match known {
-                Some(json) => promise.resolve_with(move || alloc_str_value(&json)),
-                None => lost.waiting.lock().push(promise),
+            let mut state = lost.0.lock();
+            match state.info.clone() {
+                Some(json) => {
+                    drop(state);
+                    promise.resolve_with(move || alloc_str_value(&json))
+                }
+                None => state.waiting.push(promise),
             }
         }
         None => promise.reject_string("webgpu device.lost: invalid device handle"),

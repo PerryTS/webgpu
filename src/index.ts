@@ -634,7 +634,9 @@ export declare function adapterDrop(adapter: GPUAdapter): void;
 /**
  * `device.destroy()` — waits for submitted work, then loses the device
  * (`deviceLost` settles with reason `"destroyed"`). Later work on it does
- * nothing, without errors, as the spec says. Idempotent.
+ * nothing, without errors, as the spec says. Idempotent. The handle itself
+ * is never freed (perry has no collector hook to tell when the last use is
+ * gone), so a program should not create and destroy devices in a loop.
  */
 export declare function deviceDestroy(device: GPUDevice): void;
 
