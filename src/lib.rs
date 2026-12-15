@@ -2333,11 +2333,13 @@ pub extern "C" fn js_webgpu_render_pipeline_get_bind_group_layout(
     pipeline_handle: Handle,
     index: u32,
 ) -> Handle {
-    // bgpu builds automatic layouts for render pipelines but does not
-    // hand them out yet (RFC 0004 section 6, item 3).
-    let _ = (pipeline_handle, index);
-    not_in_bgpu("renderPipeline.getBindGroupLayout");
-    0
+    with_handle::<WGPURenderPipeline, _, _>(pipeline_handle, |p| {
+        guarded(0, || {
+            let bgl = p.0.get_bind_group_layout(index);
+            register_handle(WGPUBindGroupLayout(bgl))
+        })
+    })
+    .unwrap_or(0)
 }
 
 /// `device.createRenderPipelineAsync(descriptor) -> Promise<GPURenderPipeline>`.

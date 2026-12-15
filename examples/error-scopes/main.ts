@@ -19,6 +19,8 @@ import {
   devicePushErrorScope,
   devicePopErrorScope,
   bufferGetMappedRange,
+  deviceCreateRenderPipeline,
+  renderPipelineGetBindGroupLayout,
 } from "@perryts/webgpu";
 
 const adapter = await requestAdapter();
@@ -80,6 +82,30 @@ const unmapped = deviceCreateBuffer(device, {
 devicePushErrorScope(device, "validation");
 bufferGetMappedRange(unmapped);
 check("getMappedRange when not mapped", await devicePopErrorScope(device), true);
+
+// 4b. A render pipeline's automatic layout: a group the shader leaves out
+//     is an empty layout, an index past the limit (4) is a validation error.
+const quad = deviceCreateShaderModule(
+  device,
+  `@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0.0); }
+   @fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }`
+);
+const rp = deviceCreateRenderPipeline(device, {
+  layout: "auto",
+  vertex: { module: quad, entryPoint: "vs" },
+  fragment: { module: quad, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+});
+devicePushErrorScope(device, "validation");
+const unused = renderPipelineGetBindGroupLayout(rp, 1);
+check("render getBindGroupLayout(1), unused", await devicePopErrorScope(device), false);
+// Compared as a number: perry currently reads a native i64 return as
+// falsy even when it is not 0.
+const hasLayout = (unused as number) !== 0;
+if (!hasLayout) failed++;
+console.log(`${hasLayout ? "ok  " : "FAIL"} render getBindGroupLayout(1): ${hasLayout ? "a layout" : "no layout"}`);
+devicePushErrorScope(device, "validation");
+renderPipelineGetBindGroupLayout(rp, 4);
+check("render getBindGroupLayout(4), past the limit", await devicePopErrorScope(device), true);
 
 // 5. An error no scope catches: reported on the console, and we go on.
 deviceCreateComputePipeline(device, { layout: "auto", compute: { module: bad } });

@@ -7,7 +7,7 @@ The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engin
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
 
-**Verified** on Metal through bgpu main `e6db6514` (macOS, Apple silicon):
+**Verified** on Metal through bgpu main `3aa797f2` (macOS, Apple silicon):
 
 - `examples/triangle-macos` draws the triangle;
 - `examples/compute-readback` prints PASS: a compute pass, a copy, a `MAP_READ` readback, a buffer mapped at
@@ -20,7 +20,7 @@ against bgpu itself.
 Not built yet for any other target. bgpu picks Vulkan on Linux and Android and Direct3D 12 on Windows, and the
 binding's Windows surface code (the reparent rebind) has not been tried with them.
 
-**Status of the gaps below** (bgpu main `e6db6514`): 8 (MSAA resolve) closed (#462); 1 closed apart from `map_async` waiting for all submitted
+**Status of the gaps below** (bgpu main `3aa797f2`): 3 (render pipeline layouts) closed (#464); 8 (MSAA resolve) closed (#462); 1 closed apart from `map_async` waiting for all submitted
 work (engine #457); 2 closed (#458, #459: per-device scopes and handler, device loss, `ErrorScope` exported,
 scopes carried to workers); 11 mostly closed (#461; still panicking: drawing with a failed pipeline, missing
 features, surface configuration). The rest are open. The table below is as first written,
@@ -46,7 +46,7 @@ The 69 exported `js_webgpu_*` functions, grouped. "Same" means the call exists i
 | `device_create_pipeline_layout` | `Device::create_pipeline_layout` | Same (`&[Option<&BindGroupLayout>]`, `immediate_size`: renamed). |
 | `device_create_compute_pipeline`, `…_async`, `compute_pipeline_get_bind_group_layout` | `Device::create_compute_pipeline`, `ComputePipeline::get_bind_group_layout` | Same. Async creation runs the sync call on a worker. |
 | `device_create_render_pipeline`, `…_async` | `Device::create_render_pipeline` | Same, but **a stencil state is an `assert!` on Metal** ("no native stencil yet", gap 6). |
-| `render_pipeline_get_bind_group_layout` | `RenderPipeline::get_bind_group_layout` | **Missing** (gap 3). Returns `0` and says so. |
+| `render_pipeline_get_bind_group_layout` | `RenderPipeline::get_bind_group_layout` | Same (engine #464). A group the shader leaves out is an empty layout; an index past the limit is a validation error. |
 | `device_create_command_encoder`, `command_encoder_finish` | `Device::create_command_encoder`, `CommandEncoder::finish` | Same. |
 | `command_encoder_begin_compute_pass`, `compute_pass_set_pipeline`, `…_set_bind_group`, `…_set_bind_group_dyn`, `…_dispatch_workgroups`, `…_end` | `CommandEncoder::begin_compute_pass` + `ComputePass::forget_lifetime`, the pass's calls | The calls are the same. **No `forget_lifetime`** (gap 8): the binding records the pass and replays it into a bgpu pass at `end`. |
 | `command_encoder_begin_render_pass`, `render_pass_end` | `CommandEncoder::begin_render_pass(&RenderPassDescriptor)` + `forget_lifetime` | **bgpu's own shape:** `begin_render(&RenderTargets)` with `ColorTarget` / `DepthTarget`. Recorded and replayed as for compute. `resolveTarget` maps to `ColorTarget::with_resolve_target` (engine #462). **Missing from `RenderTargets`:** stencil load/store, read-only depth/stencil, `occlusion_query_set` (gaps 4, 5, 6). |
@@ -72,7 +72,7 @@ Numbered as RFC 0004 section 6 orders them. None of these is patched in the engi
    `on_uncaptured_error`. Scopes are thread-local, so errors on a worker thread (the async pipeline calls) are
    never caught by the program's scopes. `ErrorScope` is not exported by name. Only errors of creating objects
    are reported, not of recording. No device-lost signal. (RFC 6.2)
-3. **`RenderPipeline::get_bind_group_layout`.** (RFC 6.3)
+3. **`RenderPipeline::get_bind_group_layout`.** (RFC 6.3) *Closed by engine #464.*
 4. **Occlusion queries:** the query type on Metal, and `begin/end_occlusion_query` plus the pass's query set.
    (RFC 6.7, 8)
 5. **`set_blend_constant`.** (RFC 6.7, 8)
@@ -97,7 +97,7 @@ Numbered as RFC 0004 section 6 orders them. None of these is patched in the engi
 - **Panics.** Every call that reaches bgpu runs inside `guarded`: a panic is caught at the FFI boundary (its
   message is printed), and a creating call returns `0`, the invalid handle. Without it, a panic unwinding out of
   an `extern "C"` function aborts the process.
-- **Missing calls** (blend constant, stencil reference, occlusion queries, render-pipeline layouts, the missing
+- **Missing calls** (blend constant, stencil reference, occlusion queries, the missing
   render-pass fields) print one line naming the call, once per process, and do nothing.
 - **Passes** record their commands and replay them at `end`, in order, since WebGPU locks the encoder while a
   pass is open.

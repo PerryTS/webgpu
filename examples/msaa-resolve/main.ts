@@ -3,6 +3,8 @@
 // buffer and read it back. Inside the triangle the pixels are its colour,
 // outside they are the clear colour, and along the slanted edges some
 // are in between: that only happens when the samples were resolved.
+// The triangle's colour comes from a uniform, bound through the layout
+// the pipeline made for itself (renderPipelineGetBindGroupLayout).
 import {
   GPUBufferUsage,
   GPUMapMode,
@@ -13,6 +15,10 @@ import {
   deviceCreateTexture,
   deviceCreateShaderModule,
   deviceCreateRenderPipeline,
+  renderPipelineGetBindGroupLayout,
+  deviceCreateBindGroup,
+  renderPassSetBindGroup,
+  queueWriteBuffer,
   textureCreateView,
   deviceCreateCommandEncoder,
   commandEncoderBeginRenderPass,
@@ -53,8 +59,9 @@ const shader = deviceCreateShaderModule(
     var p = array<vec2f, 3>(vec2f(0.0, 0.8), vec2f(-0.8, -0.8), vec2f(0.8, -0.8));
     return vec4f(p[i], 0.0, 1.0);
   }
+  @group(0) @binding(0) var<uniform> colour : vec4f;
   @fragment
-  fn fs_main() -> @location(0) vec4f { return vec4f(1.0, 1.0, 1.0, 1.0); }
+  fn fs_main() -> @location(0) vec4f { return colour; }
 `
 );
 const pipeline = deviceCreateRenderPipeline(device, {
@@ -63,6 +70,18 @@ const pipeline = deviceCreateRenderPipeline(device, {
   fragment: { module: shader, entryPoint: "fs_main", targets: [{ format }] },
   primitive: { topology: "triangle-list" },
   multisample: { count: 4 },
+});
+
+// The colour: red 1, green 0.5, blue 0, alpha 1, as four little-endian f32s.
+const uniform = deviceCreateBuffer(device, {
+  size: 16,
+  usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+});
+const colour = new Uint8Array([0, 0, 0x80, 0x3f, 0, 0, 0, 0x3f, 0, 0, 0, 0, 0, 0, 0x80, 0x3f]);
+queueWriteBuffer(queue, uniform, 0, colour);
+const group = deviceCreateBindGroup(device, {
+  layout: renderPipelineGetBindGroupLayout(pipeline, 0),
+  entries: [{ binding: 0, resource: { buffer: uniform } }],
 });
 
 const readback = deviceCreateBuffer(device, {
@@ -83,6 +102,7 @@ const pass = commandEncoderBeginRenderPass(enc, {
   ],
 });
 renderPassSetPipeline(pass, pipeline);
+renderPassSetBindGroup(pass, 0, group);
 renderPassDraw(pass, 3);
 renderPassEnd(pass);
 commandEncoderCopyTextureToBuffer(enc, {
@@ -103,10 +123,13 @@ for (let i = 0; i < SIZE * SIZE; i++) {
   else if (r === 0) empty++;
   else partial++;
 }
-const centre = px[((SIZE / 2) * SIZE + SIZE / 2) * 4];
+const mid = ((SIZE / 2) * SIZE + SIZE / 2) * 4;
+const centre = px[mid];
+const centreGreen = px[mid + 1];
 const corner = px[0];
 bufferUnmap(readback);
 
-console.log(`resolved ${SIZE}x${SIZE}: ${full} full, ${empty} empty, ${partial} partial; centre ${centre}, corner ${corner}`);
-const ok = centre === 255 && corner === 0 && full > 0 && empty > 0 && partial > 0;
+console.log(`resolved ${SIZE}x${SIZE}: ${full} full, ${empty} empty, ${partial} partial; centre ${centre},${centreGreen}, corner ${corner}`);
+// Green 0.5 is stored as 127 or 128.
+const ok = centre === 255 && centreGreen >= 127 && centreGreen <= 128 && corner === 0 && full > 0 && empty > 0 && partial > 0;
 console.log(ok ? "PASS" : "FAIL");
