@@ -2,12 +2,12 @@
 
 The binding's GPU layer is [bgpu](https://github.com/Bloom-Engine/engine/tree/main/native/bgpu), the Bloom
 engine's own GPU layer, instead of wgpu. bgpu's API follows wgpu 29's names, so `Cargo.toml` imports it under the
-name `wgpu` (`wgpu = { package = "bgpu", version = "0.1.0-alpha.2" }`, from crates.io), and the port reads as a diff of API differences, not renames.
+name `wgpu` (`wgpu = { package = "bgpu", version = "=0.1.0-alpha.3" }`, from crates.io), and the port reads as a diff of API differences, not renames.
 The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engine), sections 6 to 8. Its two
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
 
-**Verified** on Metal through bgpu `0.1.0-alpha.2` with perry `430926693d` (macOS, Apple silicon). Every
+**Verified** on Metal through bgpu `0.1.0-alpha.3` with perry `2e1d018897` (macOS, Apple silicon). Every
 device runs with bgpu's full WebGPU validation (`Validation::Full`). Each headless example prints PASS:
 - `examples/compute-readback`: a compute pass, a copy, a `MAP_READ` readback, a buffer mapped at
   creation;
@@ -42,8 +42,25 @@ perry builds and links every library `panic=abort`, so the binding's `catch_unwi
 perry: a panic in bgpu ends the program. Under `Validation::Full` bgpu reports misuse as validation errors
 instead; any panic left is a bgpu bug to report.
 
-Not built yet for any other target. bgpu picks Vulkan on Linux and Android and Direct3D 12 on Windows, and the
-binding's Windows surface code (the reparent rebind) has not been tried with them.
+**Other backends.** bgpu picks Vulkan on Linux and Android and Direct3D 12 on Windows; the `vulkan` feature picks
+Vulkan on any target (in the app's `perry.toml`: `[native-library."@perryts/webgpu"] features = ["vulkan"]`).
+
+- **Vulkan on macOS (MoltenVK):** all nine headless examples print PASS. This found a binding bug Metal hid: a
+  pipeline without `multisample` had sample mask 0, which Vulkan honours by drawing nothing.
+- **Windows (Direct3D 12):** all nine print PASS on an AMD Radeon 760M under Windows 11, cross-compiled from macOS
+  (#7). The `.exe`s import `d3d12.dll`, `dxgi.dll`, system DLLs and `VCRUNTIME140.dll`. That run was on the git pin
+  before alpha.3; alpha.3 adds `depth32float-stencil8` on Direct3D 12 and Vulkan, which links but has not run on
+  Windows yet.
+- **Linux (Vulkan):** all nine print PASS, cross-compiled for `linux-aarch64` and run in an Ubuntu 24.04 VM on Mesa's
+  lavapipe (Vulkan 1.4). This found a binding hang the Mac hid; see below.
+- **Android (Vulkan):** all nine print PASS on the Pixel 8 emulator (Android 15, arm64). An Android program starts
+  through perry's app shell, so each example ran inside a small `perry/ui` app; `console.log` goes to logcat under the
+  tag `Perry`. The emulator offers no ETC2, so `features` skips it.
+- **The hang:** perry-ffi's `with_handle` keeps the handle table's shard locked while its closure runs, and
+  `register_handle` writes to the same table. The binding created objects inside the parent's lookup, which hung
+  whenever the new id fell in the parent's shard: within a few objects on a 4-core VM, rarely on a many-core Mac. New
+  objects are now registered after the lookup returns; perry-ffi is being made safe for this too.
+- The windowed examples and the Windows surface code (the reparent rebind) have not been tried on these backends.
 
 **Status of the gaps below** (bgpu `0.1.0-alpha.2`): 7 (`destroy()`) closed (#483, #484); 9 (owned passes) closed (#476, #478, #481); 10 (read-only
 depth/stencil) closed (#471, #472, #474); 5 (blend constant) closed (#469, #470); 4 (occlusion queries) closed (#467); 6 (stencil) closed (#465); 3 (render pipeline layouts) closed (#464); 8 (MSAA resolve) closed (#462); 1 closed apart from `map_async` waiting for all submitted

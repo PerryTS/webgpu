@@ -24,9 +24,9 @@ perry-ffi = { git = "https://github.com/PerryTS/perry", branch = "main" }
 # bgpu: the Bloom engine's own GPU layer (Metal / Vulkan / Direct3D 12 /
 # WebGPU, one backend per build), with a wgpu-shaped API — names follow
 # wgpu 29. Imported under the name `wgpu` so the port reads as a diff of
-# API differences, not of renames. Git dependency on the engine's main
-# until bgpu 0.1.0-alpha.1 is on crates.io (docs/rfc/0004-bgpu.md).
-wgpu = { package = "bgpu", version = "0.1.0-alpha.2" }
+# API differences, not of renames. Pinned exactly: an alpha may change its
+# API between releases (docs/rfc/0004-bgpu.md in Bloom-Engine/engine).
+wgpu = { package = "bgpu", version = "=0.1.0-alpha.3" }
 
 # Async WebGPU methods run inside perry-ffi's `spawn_blocking`; bgpu's
 # futures (`request_adapter`, `request_device`, an error scope's `pop`) are
@@ -86,3 +86,10 @@ windows = { version = "0.58", features = [
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 ndk = "0.9"
+
+[features]
+# bgpu takes its backend from the target: Metal on Apple's systems, Vulkan
+# on Linux and Android, Direct3D 12 on Windows. `vulkan` names Vulkan on
+# any target, so the Vulkan backend can be run on a Mac through MoltenVK
+# (package.json: `cargo_features` for the target).
+vulkan = ["wgpu/vulkan-backend"]
