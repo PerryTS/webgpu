@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-compute-readback",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU compute: double an array on the GPU and read it back.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-error-scopes",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU error scopes: what is caught, what is reported.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}

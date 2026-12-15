@@ -1,0 +1,68 @@
+// Headless error handling: each case says what WebGPU expects and what
+// came back. Exercises error scopes on the JS thread, scopes carried to
+// an async pipeline's worker, misuse reported as a validation error, and
+// an error no scope catches (reported on the console; the program goes on).
+import {
+  GPUBufferUsage,
+  requestAdapter,
+  adapterRequestDevice,
+  deviceCreateBuffer,
+  deviceCreateShaderModule,
+  deviceCreateComputePipeline,
+  deviceCreateComputePipelineAsync,
+  devicePushErrorScope,
+  devicePopErrorScope,
+  bufferGetMappedRange,
+} from "@perryts/webgpu";
+
+const adapter = await requestAdapter();
+const { device } = await adapterRequestDevice(adapter);
+
+let failed = 0;
+function check(name: string, popped: string, wantError: boolean): void {
+  const got = popped !== "";
+  const ok = got === wantError;
+  if (!ok) failed++;
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}: ${got ? popped : "no error"}`);
+}
+
+const GOOD = `@compute @workgroup_size(1) fn main() {}`;
+const BAD = `@compute @workgroup_size(1) fn main() { let x: u32 = 1.5; }`;
+
+// 1. No error inside a scope.
+devicePushErrorScope(device, "validation");
+deviceCreateShaderModule(device, GOOD);
+check("good shader", await devicePopErrorScope(device), false);
+
+// 2. A bad shader, caught by the scope.
+devicePushErrorScope(device, "validation");
+const bad = deviceCreateShaderModule(device, BAD);
+deviceCreateComputePipeline(device, { layout: "auto", compute: { module: bad } });
+check("bad shader", await devicePopErrorScope(device), true);
+
+// 3. The same through createComputePipelineAsync: the scope pushed here
+//    catches the error made on the worker.
+devicePushErrorScope(device, "validation");
+let rejected = "";
+try {
+  await deviceCreateComputePipelineAsync(device, { layout: "auto", compute: { module: bad } });
+} catch (e) {
+  rejected = String(e);
+}
+check("bad shader, async", await devicePopErrorScope(device), true);
+console.log(`     (the promise ${rejected ? "rejected" : "resolved"})`);
+
+// 4. Misuse: reading a buffer that is not mapped is a validation error.
+const unmapped = deviceCreateBuffer(device, {
+  size: 16,
+  usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+});
+devicePushErrorScope(device, "validation");
+bufferGetMappedRange(unmapped);
+check("getMappedRange when not mapped", await devicePopErrorScope(device), true);
+
+// 5. An error no scope catches: reported on the console, and we go on.
+deviceCreateComputePipeline(device, { layout: "auto", compute: { module: bad } });
+console.log("     (still running after an uncaptured error)");
+
+console.log(failed === 0 ? "PASS" : `FAIL (${failed})`);
