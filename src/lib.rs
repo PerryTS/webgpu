@@ -53,7 +53,7 @@
 //! and we look the typed pointer up via [`with_handle`] on the way in.
 
 use perry_ffi::{
-    alloc_buffer, drop_handle, register_handle, spawn_blocking, take_handle, with_handle,
+    drop_handle, register_handle, spawn_blocking, take_handle, with_handle,
     BufferHeader, Handle, JsPromise, JsValue, Promise, StringHeader,
 };
 
@@ -81,9 +81,11 @@ fn alloc_str_value(s: &str) -> JsValue {
     JsValue::from_string_ptr(perry_ffi::alloc_string(s).as_raw())
 }
 
+/// A copy of `bytes` as a JS `Uint8Array`. perry-ffi's bytes values carry
+/// their own tag: re-boxing the cell's pointer as an object (as this did
+/// before) gives JS a plain object with no elements.
 fn alloc_buffer_value(bytes: &[u8]) -> JsValue {
-    let buf = alloc_buffer(bytes);
-    JsValue::from_object_ptr(buf as *mut perry_ffi::ObjectHeader)
+    perry_ffi::bytes::from_slice(perry_ffi::bytes::Brand::Uint8Array, bytes)
 }
 
 /// Reject a promise with `prefix: <serde_json::Error>` and bail.
@@ -421,7 +423,7 @@ pub extern "C" fn js_webgpu_buffer_get_mapped_range(
     buffer_handle: Handle,
     offset: f64,
     size: f64,
-) -> JsValue {
+) -> f64 {
     let off = offset.max(0.0) as u64;
     let sz = size.max(0.0) as u64;
 
@@ -434,10 +436,14 @@ pub extern "C" fn js_webgpu_buffer_get_mapped_range(
         slice.get_mapped_range().to_vec()
     });
 
-    match bytes {
+    let value = match bytes {
         Some(v) => alloc_buffer_value(&v),
         None => alloc_buffer_value(&[]),
-    }
+    };
+    // A `jsvalue` return travels as a C `double` (perry reads it from the
+    // float register), while perry-ffi's `JsValue` is a `u64`: hand back
+    // its bits as an `f64`.
+    f64::from_bits(value.bits())
 }
 
 /// `buffer.unmap()` — releases the host mapping. After this the host
