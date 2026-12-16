@@ -39,11 +39,13 @@ function check(name: string, ok: boolean, detail: string): void {
   console.log(`${ok ? "ok  " : "FAIL"} ${name}: ${detail}`);
 }
 
-// 1. A format the window does not offer.
+// 1. A format the window does not offer. Which formats a window offers
+// depends on the backend (Direct3D 12 offers rgba8unorm, Metal does not);
+// no backend offers a single-channel swapchain.
 devicePushErrorScope(device, "validation");
-surfaceConfigure(surface, { device, format: "rgba8unorm", width: WIDTH, height: HEIGHT });
+surfaceConfigure(surface, { device, format: "r8unorm", width: WIDTH, height: HEIGHT });
 const refused = await devicePopErrorScope(device);
-check("configure with rgba8unorm", refused !== "", refused !== "" ? refused : "no error");
+check("configure with r8unorm", refused !== "", refused !== "" ? refused : "no error");
 
 // The surface stayed unconfigured, so it gives no frame.
 const none = surfaceGetCurrentTexture(surface);
