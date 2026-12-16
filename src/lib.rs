@@ -404,7 +404,8 @@ pub struct WGPUCommandBuffer(pub Mutex<Option<CommandBuffer>>);
 pub struct WGPUTexture(pub wgpu::Texture, pub Device);
 pub struct WGPUTextureView(pub wgpu::TextureView);
 pub struct WGPUSampler(pub wgpu::Sampler);
-pub struct WGPUQuerySet(pub wgpu::QuerySet);
+/// A query set and how many queries it holds.
+pub struct WGPUQuerySet(pub wgpu::QuerySet, pub u32);
 
 // ════════════════════════════════════════════════════════════════════
 // Adapter / Device / Queue
@@ -1191,10 +1192,8 @@ fn required_limits(
         };
     }
     webgpu_limits!(decide);
-    if let Some(unknown) = requested.keys().find(|k| !known.contains(&k.as_str())) {
-        if !requested[unknown].is_null() {
-            return Err(format!("OperationError: requestDevice: \"{unknown}\" is not a limit"));
-        }
+    if let Some((unknown, _)) = requested.iter().find(|(k, v)| !v.is_null() && !known.contains(&k.as_str())) {
+        return Err(format!("OperationError: requestDevice: \"{unknown}\" is not a limit"));
     }
     Ok(limits)
 }
@@ -1802,16 +1801,13 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_compute_pass(
         _ => ComputePassDesc::default(),
     };
     let timestamps = match &desc.timestamp_writes {
-        Some(t) => {
-            if let Some(why) = missing(&[(t.query_set, Kind::QuerySet)]) {
+        Some(t) => match timestamp_writes(t) {
+            Ok(found) => Some(found),
+            Err(why) => {
                 refuse_on_encoder(encoder_handle, "beginComputePass", why);
                 return 0;
             }
-            match with_handle::<WGPUQuerySet, _, _>(t.query_set, |q| q.0.clone()) {
-                Some(set) => Some((set, t.beginning, t.end)),
-                None => return 0,
-            }
-        }
+        },
         None => None,
     };
     register_made(with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
@@ -1980,8 +1976,12 @@ pub extern "C" fn js_webgpu_compute_pass_dispatch_workgroups_indirect(
             refuse_on_encoder(pass.encoder_handle, "dispatchWorkgroupsIndirect", why);
             return;
         }
+        let Some(offset) = indirect_offset(offset) else {
+            refuse_on_encoder(pass.encoder_handle, "dispatchWorkgroupsIndirect", format!("indirectOffset {offset} is not an offset"));
+            return;
+        };
         let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
-            pass.record(ComputeCommand::DispatchIndirect(b.0.clone(), offset.max(0.0) as u64));
+            pass.record(ComputeCommand::DispatchIndirect(b.0.clone(), offset));
         });
     });
 }
@@ -3315,6 +3315,27 @@ struct TimestampWritesDesc {
     end: Option<u32>,
 }
 
+/// The query set of a pass's `timestampWrites` with its two indices, or
+/// why the pass cannot begin: an index past the set's end, or the same
+/// index twice.
+fn timestamp_writes(t: &TimestampWritesDesc) -> Result<(wgpu::QuerySet, Option<u32>, Option<u32>), String> {
+    if let Some(why) = missing(&[(t.query_set, Kind::QuerySet)]) {
+        return Err(why);
+    }
+    let Some((set, count)) = with_handle::<WGPUQuerySet, _, _>(t.query_set, |q| (q.0.clone(), q.1)) else {
+        return Err("timestampWrites: the query set is gone".to_string());
+    };
+    for (name, index) in [("beginningOfPassWriteIndex", t.beginning), ("endOfPassWriteIndex", t.end)] {
+        if let Some(i) = index.filter(|i| *i >= count) {
+            return Err(format!("timestampWrites: {name} {i} is beyond the query set's {count} queries"));
+        }
+    }
+    if t.beginning.is_some() && t.beginning == t.end {
+        return Err("timestampWrites: both indices name the same query".to_string());
+    }
+    Ok((set, t.beginning, t.end))
+}
+
 fn parse_load_op_color(s: Option<&str>, clear: Option<&ColorClearValue>) -> wgpu::LoadOp<wgpu::Color> {
     match s.unwrap_or("clear") {
         "load" => wgpu::LoadOp::Load,
@@ -3487,9 +3508,12 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
 
     let occlusion = occlusion_qs_ptr.map(|q| unsafe { (*q).clone() });
     let timestamps = match &desc.timestamp_writes {
-        Some(t) => match with_handle::<WGPUQuerySet, _, _>(t.query_set, |q| q.0.clone()) {
-            Some(set) => Some((set, t.beginning, t.end)),
-            None => return 0,
+        Some(t) => match timestamp_writes(t) {
+            Ok(found) => Some(found),
+            Err(why) => {
+                refuse_on_encoder(encoder_handle, "beginRenderPass", why);
+                return 0;
+            }
         },
         None => None,
     };
@@ -3765,6 +3789,11 @@ pub extern "C" fn js_webgpu_render_pass_draw_indexed_indirect(
     );
 }
 
+/// An indirect call's byte offset: a whole number, not negative.
+fn indirect_offset(offset: f64) -> Option<u64> {
+    (offset >= 0.0 && offset.fract() == 0.0 && offset <= u64::MAX as f64).then_some(offset as u64)
+}
+
 fn render_pass_indirect(
     pass_handle: Handle,
     buffer_handle: Handle,
@@ -3779,8 +3808,12 @@ fn render_pass_indirect(
             refuse_on_encoder(pass.encoder_handle, call, why);
             return;
         }
+        let Some(offset) = indirect_offset(offset) else {
+            refuse_on_encoder(pass.encoder_handle, call, format!("indirectOffset {offset} is not an offset"));
+            return;
+        };
         let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
-            pass.record(command(b.0.clone(), offset.max(0.0) as u64));
+            pass.record(command(b.0.clone(), offset));
         });
     });
 }
@@ -3937,7 +3970,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_query_set(
             ty,
             count: desc.count,
         });
-        made(WGPUQuerySet(qs))
+        made(WGPUQuerySet(qs, desc.count))
     }))
     )
 }

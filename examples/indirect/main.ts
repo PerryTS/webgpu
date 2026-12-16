@@ -209,6 +209,20 @@ const half = (SIZE * SIZE) / 2;
 check("drawIndirect, left half red", left === half, `${left}/${half}`);
 check("drawIndexedIndirect, right half green", right === half, `${right}/${half}`);
 
+// An offset below 0 is refused, not read as 0.
+devicePushErrorScope(device, "validation");
+const minus = deviceCreateCommandEncoder(device);
+const minusPass = commandEncoderBeginRenderPass(minus, {
+  colorAttachments: [{ view: textureCreateView(colour), loadOp: "load", storeOp: "store" }],
+});
+renderPassSetVertexBuffer(minusPass, 0, vertices);
+renderPassSetPipeline(minusPass, pipeline("red"));
+renderPassDrawIndirect(minusPass, drawArgs, -16);
+renderPassEnd(minusPass);
+commandEncoderFinish(minus);
+const negative = await devicePopErrorScope(device);
+check("drawIndirect at offset -16", negative.includes("indirectOffset"), negative === "" ? "no error" : negative);
+
 // A destroyed indirect buffer.
 bufferDestroy(drawArgs);
 devicePushErrorScope(device, "validation");

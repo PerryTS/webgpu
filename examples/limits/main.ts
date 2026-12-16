@@ -93,5 +93,7 @@ const unknown = await rejects({ requiredLimits: { maxTeapots: 3 } });
 check("a name that is no limit", unknown.indexOf("maxTeapots") >= 0, unknown === "" ? "resolved" : unknown);
 const absent = await rejects({ requiredLimits: { maxTeapots: undefined, maxBindGroups: undefined } });
 check("undefined limits", absent === "", absent === "" ? "resolved" : absent);
+const mixed = await rejects({ requiredLimits: { aTeapot: null, maxTeapots: 3 } });
+check("an unknown name after a null one", mixed.indexOf("maxTeapots") >= 0, mixed === "" ? "resolved" : mixed);
 
 console.log(failed === 0 ? "PASS" : `FAIL (${failed})`);

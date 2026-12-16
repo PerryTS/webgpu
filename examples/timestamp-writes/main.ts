@@ -1,8 +1,8 @@
 // Headless timestampWrites: a render pass and a compute pass each write
 // the time they began and ended into a "timestamp" query set (queries 0, 1
 // and 2, 3). Resolved and read back, each is a u64 of nanoseconds: none is
-// 0, and no pass ends before it begins. Query 4 is never written and
-// resolves to 0.
+// 0, and no pass ends before it begins. A write index past the set's end is
+// a validation error.
 //   Without "timestamp-query" on the device, the query set is a validation
 //   error (examples/features); an adapter without the feature skips.
 import {
@@ -42,7 +42,7 @@ import {
   devicePopErrorScope,
 } from "@perryts/webgpu";
 
-const QUERIES = 5;
+const QUERIES = 4;
 const adapter = await requestAdapter();
 const features: string[] = JSON.parse(adapterGetFeatures(adapter));
 if (features.indexOf("timestamp-query") < 0) {
@@ -142,6 +142,17 @@ function check(name: string, ok: boolean, detail: string): void {
 check("passes with timestampWrites", error === "", error === "" ? "no error" : error);
 check("render pass", at[0] > 0 && at[1] >= at[0], `began ${at[0]}, ended ${at[1]}, ${at[1] - at[0]} ns`);
 check("compute pass", at[2] > 0 && at[3] >= at[2], `began ${at[2]}, ended ${at[3]}, ${at[3] - at[2]} ns`);
-check("compute after render", at[2] >= at[0], `${at[2] - at[0]} ns later`);
-check("a query never written", at[4] === 0, `${at[4]}`);
+// The GPU may run the two passes in either order: reported, not checked.
+console.log(`     compute began ${at[2] - at[0]} ns after render`);
+
+// An index past the query set's end is refused when the pass begins.
+devicePushErrorScope(device, "validation");
+const enc2 = deviceCreateCommandEncoder(device);
+const past = commandEncoderBeginComputePass(enc2, {
+  timestampWrites: { querySet: queries, beginningOfPassWriteIndex: QUERIES },
+});
+computePassEnd(past);
+commandEncoderFinish(enc2);
+const refused = await devicePopErrorScope(device);
+check("an index past the set is refused", refused.includes("beyond the query set"), refused === "" ? "no error" : refused);
 console.log(failed === 0 ? "PASS" : `FAIL (${failed})`);
