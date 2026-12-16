@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-indirect",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU indirect draws and dispatches: arguments read from a buffer.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}

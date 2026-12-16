@@ -30,6 +30,17 @@ device runs with bgpu's full WebGPU validation (`Validation::Full`). Each headle
   timestamp query set and an `unclippedDepth` pipeline are each a validation error naming the feature; a name that
   is no format or no feature is an error; all 42 core formats make a texture, and so do all BC and ASTC formats on
   a device that asks for their feature.
+- `examples/shadow-compare`: a depth texture written in one pass and read in the next through a comparison
+  sampler (`textureSampleCompare`), as a shadow map is: `depth32float` and `depth24plus`, the pipeline's own layout
+  and an explicit one, a clockwise front face with culling and a viewport, and the shadow pass submitted while the
+  main pass is open on another encoder;
+- `examples/limits`: a device asked for nothing has WebGPU's default limits; one asked for the adapter's largest
+  2D texture makes it, and the default device refuses it; a limit beyond the adapter's or a name that is no limit
+  rejects the request; `requestAdapter(undefined)` is accepted;
+- `examples/indirect`: `drawIndirect`, `drawIndexedIndirect` and `dispatchWorkgroupsIndirect` read their arguments
+  from a buffer at an offset; a destroyed indirect buffer is a validation error.
+
+These three were added after 0.4.0 and have run on Metal only (perry `42e9909b2e`).
 
 And in a window:
 - `examples/triangle-macos` draws the triangle;

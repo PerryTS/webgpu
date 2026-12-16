@@ -7,6 +7,8 @@
  * # Surface coverage
  *
  * - **Adapter / Device / Queue**: requestAdapter, adapterRequestDevice,
+ *   adapterGetFeatures / adapterGetLimits / deviceGetFeatures /
+ *   deviceGetLimits,
  *   adapterDrop, deviceDestroy, devicePoll
  * - **Buffer**: deviceCreateBuffer, bufferDestroy, bufferMapAsync,
  *   bufferGetMappedRange, bufferUnmap
@@ -974,6 +976,17 @@ export declare function computePassDispatchWorkgroups(
   z?: number
 ): void;
 
+/**
+ * `pass.dispatchWorkgroupsIndirect(indirectBuffer, indirectOffset)`. The
+ * buffer (usage `INDIRECT`) holds three u32 at the offset: the workgroup
+ * counts in x, y and z.
+ */
+export declare function computePassDispatchWorkgroupsIndirect(
+  pass: GPUComputePassEncoder,
+  indirectBuffer: GPUBuffer,
+  indirectOffset: number
+): void;
+
 /** `pass.end()` — finalises the pass. */
 export declare function computePassEnd(pass: GPUComputePassEncoder): void;
 
@@ -1038,6 +1051,28 @@ export declare function renderPassDrawIndexed(
   firstIndex?: number,
   baseVertex?: number,
   firstInstance?: number
+): void;
+
+/**
+ * `pass.drawIndirect(indirectBuffer, indirectOffset)`. The buffer (usage
+ * `INDIRECT`) holds four u32 at the offset: vertexCount, instanceCount,
+ * firstVertex, firstInstance.
+ */
+export declare function renderPassDrawIndirect(
+  pass: GPURenderPassEncoder,
+  indirectBuffer: GPUBuffer,
+  indirectOffset: number
+): void;
+
+/**
+ * `pass.drawIndexedIndirect(indirectBuffer, indirectOffset)`. Five u32 at
+ * the offset: indexCount, instanceCount, firstIndex, baseVertex (an i32),
+ * firstInstance.
+ */
+export declare function renderPassDrawIndexedIndirect(
+  pass: GPURenderPassEncoder,
+  indirectBuffer: GPUBuffer,
+  indirectOffset: number
 ): void;
 
 /** `pass.setViewport(x, y, w, h, minDepth, maxDepth)`. */

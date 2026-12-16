@@ -175,20 +175,20 @@ WebGPU is a W3C spec. This package is a **direct binding** to [bgpu](https://git
 1. **Bring your shader from a browser**: WGSL is the same. Descriptor shapes (`GPUBufferDescriptor`, `GPURenderPipelineDescriptor`, …) are the same JSON-serialisable objects with identical field names. `GPUBufferUsage.STORAGE` is `0x80` here just like in the browser.
 2. **bgpu's rules are the binding's rules.** bgpu validates what keeps the GPU safe (limits, usage conflicts within a pass), not yet every rule of the spec.
 
-**On bgpu, today** ([docs/bgpu-port.md](docs/bgpu-port.md) lists every call and every backend run): bgpu picks Metal on Apple platforms, Vulkan on Linux and Android, and Direct3D 12 on Windows. The `vulkan` cargo feature picks Vulkan anywhere (set it in your app's `perry.toml`: `[native-library."@perryts/webgpu"] features = ["vulkan"]`). The nine console examples under [`examples/`](examples/) pass on Metal, Vulkan (Linux, Android, MoltenVK) and Direct3D 12; the two window examples pass on Metal and Direct3D 12. bgpu is an alpha, pinned to one exact version; a new alpha is a deliberate update of this package.
+**On bgpu, today** ([docs/bgpu-port.md](docs/bgpu-port.md) lists every call and every backend run): bgpu picks Metal on Apple platforms, Vulkan on Linux and Android, and Direct3D 12 on Windows. The `vulkan` cargo feature picks Vulkan anywhere (set it in your app's `perry.toml`: `[native-library."@perryts/webgpu"] features = ["vulkan"]`). Nine console examples under [`examples/`](examples/) pass on Metal, Vulkan (Linux, Android, MoltenVK) and Direct3D 12; three newer ones (`shadow-compare`, `limits`, `indirect`) have run on Metal only. The two window examples pass on Metal and Direct3D 12. bgpu is an alpha, pinned to one exact version; a new alpha is a deliberate update of this package.
 
 The one un-spec-y thing is the **flat function shape**: `deviceCreateBuffer(device, descriptor)` instead of `device.createBuffer(descriptor)`. Same arguments, just receiver-as-first-arg. A class wrapper that restores literal spec parity will land once Perry's compiler grows codegen support for class-method dispatch on registered handles (the "property/method tower used for Web Fetch handles" called out in [#571](https://github.com/PerryTS/perry/issues/571)).
 
 ## Surface coverage
 
-- **Adapter / Device / Queue**: `requestAdapter`, `adapterRequestDevice`, `adapterDrop`, `deviceDestroy`, `devicePoll`
+- **Adapter / Device / Queue**: `requestAdapter`, `adapterRequestDevice` (with `requiredFeatures` and `requiredLimits`), `adapterGetFeatures` / `adapterGetLimits` / `deviceGetFeatures` / `deviceGetLimits` (each returns JSON), `adapterDrop`, `deviceDestroy`, `devicePoll`
 - **Buffer**: `deviceCreateBuffer`, `bufferDestroy`, `bufferMapAsync`, `bufferGetMappedRange`, `bufferUnmap`
 - **Shader**: `deviceCreateShaderModule` (WGSL only — same as browser)
 - **Bindings**: `deviceCreateBindGroupLayout` / `deviceCreatePipelineLayout` / `deviceCreateBindGroup` (with buffer / sampler / textureView resources, plus dynamic offsets)
 - **Pipelines**: compute + render, sync + async, plus `getBindGroupLayout` accessors
 - **Textures**: `deviceCreateTexture` / `textureCreateView` / `textureDestroy` / `deviceCreateSampler` — full TextureFormat / TextureViewDimension / TextureAspect / FilterMode / AddressMode / CompareFunction surface
-- **Render pass**: full method tower — `setPipeline` / `setBindGroup` (with dynamic offsets) / `setVertexBuffer` / `setIndexBuffer` / `draw` / `drawIndexed` / `setViewport` / `setScissorRect` / `setBlendConstant` / `setStencilReference` / `beginOcclusionQuery` / `endOcclusionQuery` / `end`
-- **Compute pass**: `setPipeline` / `setBindGroup` (with dynamic offsets) / `dispatchWorkgroups` / `end`
+- **Render pass**: full method tower — `setPipeline` / `setBindGroup` (with dynamic offsets) / `setVertexBuffer` / `setIndexBuffer` / `draw` / `drawIndexed` / `drawIndirect` / `drawIndexedIndirect` / `setViewport` / `setScissorRect` / `setBlendConstant` / `setStencilReference` / `beginOcclusionQuery` / `endOcclusionQuery` / `end`
+- **Compute pass**: `setPipeline` / `setBindGroup` (with dynamic offsets) / `dispatchWorkgroups` / `dispatchWorkgroupsIndirect` / `end`
 - **Command encoder**: `beginComputePass` / `beginRenderPass` / `copyBufferToBuffer` / `copyBufferToTexture` / `copyTextureToBuffer` / `copyTextureToTexture` / `resolveQuerySet` / `finish`
 - **Queue**: `submit` / `writeBuffer` / `writeTexture` / `onSubmittedWorkDone` (real device-poll, not a stub)
 - **QuerySet**: `deviceCreateQuerySet` (occlusion + timestamp) / `querySetDestroy`

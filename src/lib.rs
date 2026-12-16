@@ -271,6 +271,7 @@ fn apply_compute(pass: &mut wgpu::ComputePass<'_>, command: &ComputeCommand) {
         ComputeCommand::SetPipeline(p) => pass.set_pipeline(p),
         ComputeCommand::SetBindGroup(i, g, offsets) => pass.set_bind_group(*i, g, offsets),
         ComputeCommand::Dispatch(x, y, z) => pass.dispatch_workgroups(*x, *y, *z),
+        ComputeCommand::DispatchIndirect(b, at) => pass.dispatch_workgroups_indirect(b, *at),
     }
 }
 
@@ -286,6 +287,8 @@ fn apply_render(pass: &mut wgpu::RenderPass<'_>, command: &RenderCommand) {
         }
         RenderCommand::Draw(v, i) => pass.draw(v.clone(), i.clone()),
         RenderCommand::DrawIndexed(ix, base, i) => pass.draw_indexed(ix.clone(), *base, i.clone()),
+        RenderCommand::DrawIndirect(b, at) => pass.draw_indirect(b, *at),
+        RenderCommand::DrawIndexedIndirect(b, at) => pass.draw_indexed_indirect(b, *at),
         RenderCommand::SetViewport([x, y, w, h, near, far]) => {
             pass.set_viewport(*x, *y, *w, *h, *near, *far)
         }
@@ -301,6 +304,7 @@ enum ComputeCommand {
     SetPipeline(ComputePipeline),
     SetBindGroup(u32, BindGroup, Vec<u32>),
     Dispatch(u32, u32, u32),
+    DispatchIndirect(Buffer, u64),
 }
 
 /// View, load, store, and the resolve target if any.
@@ -328,6 +332,8 @@ enum RenderCommand {
     SetIndexBuffer(Buffer, wgpu::IndexFormat, u64, u64),
     Draw(std::ops::Range<u32>, std::ops::Range<u32>),
     DrawIndexed(std::ops::Range<u32>, i32, std::ops::Range<u32>),
+    DrawIndirect(Buffer, u64),
+    DrawIndexedIndirect(Buffer, u64),
     SetViewport([f32; 6]),
     SetScissorRect(u32, u32, u32, u32),
     SetStencilReference(u32),
@@ -1896,6 +1902,27 @@ pub extern "C" fn js_webgpu_compute_pass_dispatch_workgroups(
         let mut slot = cp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
         pass.record(ComputeCommand::Dispatch(x.max(1), y.max(1), z.max(1)));
+    });
+}
+
+/// `pass.dispatchWorkgroupsIndirect(indirectBuffer, indirectOffset)`: the
+/// three workgroup counts are read from the buffer when the pass runs.
+#[no_mangle]
+pub extern "C" fn js_webgpu_compute_pass_dispatch_workgroups_indirect(
+    pass_handle: Handle,
+    buffer_handle: Handle,
+    offset: f64,
+) {
+    let _ = with_handle::<WGPUComputePass, _, _>(pass_handle, |cp| {
+        let mut slot = cp.0.lock();
+        let Some(pass) = slot.as_mut() else { return };
+        if let Some(why) = missing(&[(buffer_handle, Kind::Buffer)]) {
+            refuse_on_encoder(pass.encoder_handle, "dispatchWorkgroupsIndirect", why);
+            return;
+        }
+        let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
+            pass.record(ComputeCommand::DispatchIndirect(b.0.clone(), offset.max(0.0) as u64));
+        });
     });
 }
 
@@ -3615,6 +3642,56 @@ pub extern "C" fn js_webgpu_render_pass_draw_indexed(
             base_vertex,
             first_instance..first_instance + inst,
         ));
+    });
+}
+
+/// `pass.drawIndirect(indirectBuffer, indirectOffset)`: the four draw
+/// arguments (vertexCount, instanceCount, firstVertex, firstInstance) are
+/// read from the buffer when the pass runs.
+#[no_mangle]
+pub extern "C" fn js_webgpu_render_pass_draw_indirect(
+    pass_handle: Handle,
+    buffer_handle: Handle,
+    offset: f64,
+) {
+    render_pass_indirect(pass_handle, buffer_handle, offset, "drawIndirect", RenderCommand::DrawIndirect);
+}
+
+/// `pass.drawIndexedIndirect(indirectBuffer, indirectOffset)`: five
+/// arguments (indexCount, instanceCount, firstIndex, baseVertex,
+/// firstInstance) read from the buffer.
+#[no_mangle]
+pub extern "C" fn js_webgpu_render_pass_draw_indexed_indirect(
+    pass_handle: Handle,
+    buffer_handle: Handle,
+    offset: f64,
+) {
+    render_pass_indirect(
+        pass_handle,
+        buffer_handle,
+        offset,
+        "drawIndexedIndirect",
+        RenderCommand::DrawIndexedIndirect,
+    );
+}
+
+fn render_pass_indirect(
+    pass_handle: Handle,
+    buffer_handle: Handle,
+    offset: f64,
+    call: &'static str,
+    command: fn(Buffer, u64) -> RenderCommand,
+) {
+    let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
+        let mut slot = rp.0.lock();
+        let Some(pass) = slot.as_mut() else { return };
+        if let Some(why) = missing(&[(buffer_handle, Kind::Buffer)]) {
+            refuse_on_encoder(pass.encoder_handle, call, why);
+            return;
+        }
+        let _ = with_handle::<WGPUBuffer, _, _>(buffer_handle, |b| {
+            pass.record(command(b.0.clone(), offset.max(0.0) as u64));
+        });
     });
 }
 
