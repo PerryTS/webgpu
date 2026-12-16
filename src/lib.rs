@@ -4272,9 +4272,9 @@ pub extern "C" fn js_webgpu_surface_get_view_ptr(surface_handle: Handle) -> i64 
 
 /// `navigator.gpu.getPreferredCanvasFormat()` (queried per-surface so we
 /// can validate it against the chosen adapter). Returns the surface's
-/// first supported format as a string, or `"bgra8unorm"` if the handle
-/// pair is unknown. The returned `i64` is a `*StringHeader` address —
-/// declared `i64_str` in the manifest.
+/// preferred format as a string, or `"bgra8unorm"` if the handle pair is
+/// unknown. The returned `i64` is a `*StringHeader` address — declared
+/// `i64_str` in the manifest.
 #[no_mangle]
 pub extern "C" fn js_webgpu_surface_get_preferred_format(
     surface_handle: Handle,
@@ -4282,13 +4282,26 @@ pub extern "C" fn js_webgpu_surface_get_preferred_format(
 ) -> i64 {
     let fmt = with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
         with_handle::<WGPUAdapter, _, _>(adapter_handle, |a| {
-            s.surface.get_capabilities(&a.0).formats.first().copied()
+            preferred_surface_format(&s.surface.get_capabilities(&a.0).formats)
         })
         .flatten()
     })
     .flatten();
     let name = fmt.map(surface_format_to_str).unwrap_or("bgra8unorm");
     perry_ffi::alloc_string(name).as_raw() as i64
+}
+
+/// The spec's `getPreferredCanvasFormat()` is always `bgra8unorm` or
+/// `rgba8unorm`, never an `-srgb` format: shaders written for the browser
+/// output sRGB-encoded colours, and an `-srgb` swapchain would encode them a
+/// second time. Direct3D 12 lists `bgra8unorm-srgb` first, so the surface's
+/// first format is not the answer.
+fn preferred_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    use wgpu::TextureFormat as F;
+    [F::Bgra8Unorm, F::Rgba8Unorm]
+        .into_iter()
+        .find(|f| formats.contains(f))
+        .or_else(|| formats.first().map(|f| f.remove_srgb_suffix()))
 }
 
 /// `context.configure(configuration)` — bind the surface to a device and
@@ -4835,6 +4848,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn preferred_surface_format_is_never_srgb() {
+        use wgpu::TextureFormat as F;
+        // Direct3D 12's order: the -srgb variant first.
+        let d3d12 = [F::Bgra8UnormSrgb, F::Bgra8Unorm, F::Rgba8Unorm, F::Rgba16Float];
+        assert_eq!(preferred_surface_format(&d3d12), Some(F::Bgra8Unorm));
+        assert_eq!(preferred_surface_format(&[F::Rgba8UnormSrgb, F::Rgba8Unorm]), Some(F::Rgba8Unorm));
+        assert_eq!(preferred_surface_format(&[F::Bgra8UnormSrgb]), Some(F::Bgra8Unorm));
+        assert_eq!(preferred_surface_format(&[F::Rgba16Float]), Some(F::Rgba16Float));
+        assert_eq!(preferred_surface_format(&[]), None);
+    }
 
     #[test]
     fn parse_buffer_bindings() {
