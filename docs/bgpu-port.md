@@ -38,9 +38,11 @@ device runs with bgpu's full WebGPU validation (`Validation::Full`). Each headle
   2D texture makes it, and the default device refuses it; a limit beyond the adapter's or a name that is no limit
   rejects the request; `requestAdapter(undefined)` is accepted;
 - `examples/indirect`: `drawIndirect`, `drawIndexedIndirect` and `dispatchWorkgroupsIndirect` read their arguments
-  from a buffer at an offset; a destroyed indirect buffer is a validation error.
+  from a buffer at an offset; a destroyed indirect buffer is a validation error;
+- `examples/timestamp-writes`: a render pass and a compute pass write when they began and ended into a
+  `"timestamp"` query set (`timestampWrites`); resolved, no time is 0 and no pass ends before it begins.
 
-These three were added after 0.4.0 and have run on Metal and on Vulkan through MoltenVK only (perry `42e9909b2e`).
+These four were added after 0.4.0 and have run on Metal and on Vulkan through MoltenVK only (perry `42e9909b2e`).
 
 And in a window:
 - `examples/triangle-macos` draws the triangle;

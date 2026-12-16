@@ -1753,13 +1753,48 @@ pub extern "C" fn js_webgpu_device_create_command_encoder(device_handle: Handle)
     )
 }
 
-/// `encoder.beginComputePass() -> GPUComputePassEncoder` — synchronous.
-/// The pass owns the encoder until `pass.end()` gives it back (see
-/// [`WGPUCommandEncoder`]).
+/// `encoder.beginComputePass(descriptor?) -> GPUComputePassEncoder` —
+/// synchronous. The pass owns the encoder until `pass.end()` gives it back
+/// (see [`WGPUCommandEncoder`]). The descriptor's `timestampWrites` is read.
+///
+/// # Safety
+///
+/// `descriptor_ptr` must be null or a Perry-runtime `StringHeader`.
 #[no_mangle]
-pub extern "C" fn js_webgpu_command_encoder_begin_compute_pass(
+pub unsafe extern "C" fn js_webgpu_command_encoder_begin_compute_pass(
     encoder_handle: Handle,
+    descriptor_ptr: *const StringHeader,
 ) -> Handle {
+    #[derive(Deserialize, Default)]
+    struct ComputePassDesc {
+        #[serde(rename = "timestampWrites", default)]
+        timestamp_writes: Option<TimestampWritesDesc>,
+    }
+    let desc: ComputePassDesc = match read_str(descriptor_ptr) {
+        Some(json) if !json.is_empty() && json != "undefined" && json != "null" => {
+            match serde_json::from_str(&json) {
+                Ok(d) => d,
+                Err(e) => {
+                    refuse_on_encoder(encoder_handle, "beginComputePass", e.to_string());
+                    return 0;
+                }
+            }
+        }
+        _ => ComputePassDesc::default(),
+    };
+    let timestamps = match &desc.timestamp_writes {
+        Some(t) => {
+            if let Some(why) = missing(&[(t.query_set, Kind::QuerySet)]) {
+                refuse_on_encoder(encoder_handle, "beginComputePass", why);
+                return 0;
+            }
+            match with_handle::<WGPUQuerySet, _, _>(t.query_set, |q| q.0.clone()) {
+                Some(set) => Some((set, t.beginning, t.end)),
+                None => return 0,
+            }
+        }
+        None => None,
+    };
     register_made(with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
         let Some(encoder) = ce.take_for_pass(&mut slot, "beginComputePass") else {
@@ -1769,7 +1804,13 @@ pub extern "C" fn js_webgpu_command_encoder_begin_compute_pass(
             Some(encoder.into_compute_pass(|e| {
                 e.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: None,
-                    timestamp_writes: None,
+                    timestamp_writes: timestamps.as_ref().map(|(set, beginning, end)| {
+                        wgpu::ComputePassTimestampWrites {
+                            query_set: set,
+                            beginning_of_pass_write_index: *beginning,
+                            end_of_pass_write_index: *end,
+                        }
+                    }),
                 })
             }))
         });
@@ -3239,6 +3280,20 @@ struct RenderPassDescriptor {
     depth_stencil_attachment: Option<RenderPassDepthStencilAttachmentDesc>,
     #[serde(rename = "occlusionQuerySet", default)]
     occlusion_query_set: Option<i64>,
+    #[serde(rename = "timestampWrites", default)]
+    timestamp_writes: Option<TimestampWritesDesc>,
+}
+
+/// The spec's `GPURenderPassTimestampWrites` / `GPUComputePassTimestampWrites`:
+/// where a pass writes the time it began and ended.
+#[derive(Deserialize)]
+struct TimestampWritesDesc {
+    #[serde(rename = "querySet")]
+    query_set: i64,
+    #[serde(rename = "beginningOfPassWriteIndex", default)]
+    beginning: Option<u32>,
+    #[serde(rename = "endOfPassWriteIndex", default)]
+    end: Option<u32>,
 }
 
 fn parse_load_op_color(s: Option<&str>, clear: Option<&ColorClearValue>) -> wgpu::LoadOp<wgpu::Color> {
@@ -3304,6 +3359,9 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
     }
     if let Some(q) = desc.occlusion_query_set {
         named.push((q, Kind::QuerySet));
+    }
+    if let Some(t) = &desc.timestamp_writes {
+        named.push((t.query_set, Kind::QuerySet));
     }
     if let Some(why) = missing(&named) {
         refuse_on_encoder(encoder_handle, "beginRenderPass", why);
@@ -3409,6 +3467,13 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
     };
 
     let occlusion = occlusion_qs_ptr.map(|q| unsafe { (*q).clone() });
+    let timestamps = match &desc.timestamp_writes {
+        Some(t) => match with_handle::<WGPUQuerySet, _, _>(t.query_set, |q| q.0.clone()) {
+            Some(set) => Some((set, t.beginning, t.end)),
+            None => return 0,
+        },
+        None => None,
+    };
 
     register_made(with_handle::<WGPUCommandEncoder, _, _>(encoder_handle, |ce| {
         let mut slot = ce.0.lock();
@@ -3447,7 +3512,13 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
                 label: desc.label.as_deref(),
                 color: &color,
                 depth,
-                timestamps: None,
+                timestamps: timestamps.as_ref().map(|(set, beginning, end)| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set: set,
+                        beginning_of_pass_write_index: *beginning,
+                        end_of_pass_write_index: *end,
+                    }
+                }),
             };
             Some(match &occlusion {
                 Some(queries) => encoder.into_render_pass(|e| e.begin_render_occluded(&targets, queries)),

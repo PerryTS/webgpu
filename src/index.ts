@@ -529,6 +529,7 @@ export interface GPURenderPassDescriptor {
   colorAttachments: (GPURenderPassColorAttachment | null)[];
   depthStencilAttachment?: GPURenderPassDepthStencilAttachment;
   occlusionQuerySet?: GPUQuerySet;
+  timestampWrites?: GPUPassTimestampWrites;
 }
 
 // ─── Query set ────────────────────────────────────────────────────
@@ -883,10 +884,29 @@ export declare function querySetDestroy(querySet: GPUQuerySet): void;
 /** `device.createCommandEncoder()` — synchronous. */
 export declare function deviceCreateCommandEncoder(device: GPUDevice): GPUCommandEncoder;
 
-/** `encoder.beginComputePass()` — synchronous. */
+/** `encoder.beginComputePass(descriptor?)` — synchronous. */
 export declare function commandEncoderBeginComputePass(
-  encoder: GPUCommandEncoder
+  encoder: GPUCommandEncoder,
+  descriptor?: GPUComputePassDescriptor
 ): GPUComputePassEncoder;
+
+/** The spec's `GPUComputePassDescriptor`, as far as the binding reads it. */
+export interface GPUComputePassDescriptor {
+  label?: string;
+  timestampWrites?: GPUPassTimestampWrites;
+}
+
+/**
+ * The spec's `GPURenderPassTimestampWrites` and
+ * `GPUComputePassTimestampWrites`: the pass writes the time it began and
+ * the time it ended, in nanoseconds, into a `"timestamp"` query set. Needs
+ * a device asked for `"timestamp-query"`.
+ */
+export interface GPUPassTimestampWrites {
+  querySet: GPUQuerySet;
+  beginningOfPassWriteIndex?: number;
+  endOfPassWriteIndex?: number;
+}
 
 /** `encoder.beginRenderPass(descriptor)` — synchronous. */
 export declare function commandEncoderBeginRenderPass(
