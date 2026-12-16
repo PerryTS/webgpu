@@ -31,6 +31,8 @@
   "files": [
     "src/",
     "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
     "README.md"
   ],
   "publishConfig": {
@@ -40,8 +42,12 @@
     "nativeLibrary": {
       "abiVersion": "0.5",
       "functions": [
-        { "name": "js_webgpu_request_adapter",                          "params": ["i64"],                                                       "returns": "promise" },
+        { "name": "js_webgpu_request_adapter",                          "params": ["jsvalue"],                                                   "returns": "promise" },
         { "name": "js_webgpu_adapter_request_device",                   "params": ["i64", "json"],                                               "returns": "promise" },
+        { "name": "js_webgpu_adapter_get_features",                     "params": ["i64"],                                                       "returns": "i64_str" },
+        { "name": "js_webgpu_adapter_get_limits",                       "params": ["i64"],                                                       "returns": "i64_str" },
+        { "name": "js_webgpu_device_get_features",                      "params": ["i64"],                                                       "returns": "i64_str" },
+        { "name": "js_webgpu_device_get_limits",                        "params": ["i64"],                                                       "returns": "i64_str" },
         { "name": "js_webgpu_adapter_drop",                             "params": ["i64"],                                                       "returns": "void" },
         { "name": "js_webgpu_device_destroy",                           "params": ["i64"],                                                       "returns": "void" },
         { "name": "js_webgpu_device_lost",                              "params": ["i64"],                                                       "returns": "promise" },

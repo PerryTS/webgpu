@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-limits",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU limits and features: what an adapter offers and what a device is given.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}
