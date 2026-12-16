@@ -66,6 +66,7 @@ let attempts = 0;
 async function finish(): Promise<void> {
   check("frames drawn", frames >= 3, `${frames}`);
   console.log(failed === 0 ? "PASS" : `FAIL (${failed})`);
+  process.exit(failed === 0 ? 0 : 1);
 }
 function drawFrame(): void {
   attempts++;
