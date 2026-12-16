@@ -350,6 +350,8 @@ export interface GPUBindGroupDescriptor {
 export interface GPUProgrammableStage {
   module: GPUShaderModule;
   entryPoint?: string;
+  /** Values for the shader's `override`s, by name or by `@id` as a string. */
+  constants?: Record<string, number | boolean>;
 }
 
 export interface GPUComputePipelineDescriptor {

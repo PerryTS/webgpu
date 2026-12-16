@@ -1668,11 +1668,36 @@ struct ComputePipelineDescriptor {
     compute: ProgrammableStage,
 }
 
+/// A stage's `constants`: values for the shader's `override`s, by name or
+/// by `@id` as a decimal string. A boolean is 1 or 0, as in the spec; an
+/// undefined (null) entry is left out.
+fn de_constants<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(String, f64)>, D::Error> {
+    use serde::de::Error;
+    let map: Option<serde_json::Map<String, serde_json::Value>> = Option::deserialize(d)?;
+    let mut out = Vec::new();
+    for (name, value) in map.unwrap_or_default() {
+        match value {
+            serde_json::Value::Null => {}
+            serde_json::Value::Bool(b) => out.push((name, if b { 1.0 } else { 0.0 })),
+            serde_json::Value::Number(n) => out.push((name, n.as_f64().unwrap_or(0.0))),
+            other => return Err(D::Error::custom(format!("constants: \"{name}\" is {other}, not a number"))),
+        }
+    }
+    Ok(out)
+}
+
+/// The constants as bgpu takes them.
+fn constant_refs(constants: &[(String, f64)]) -> Vec<(&str, f64)> {
+    constants.iter().map(|(k, v)| (k.as_str(), *v)).collect()
+}
+
 #[derive(Deserialize)]
 struct ProgrammableStage {
     module: i64,
     #[serde(rename = "entryPoint", default)]
     entry_point: Option<String>,
+    #[serde(default, deserialize_with = "de_constants")]
+    constants: Vec<(String, f64)>,
 }
 
 /// `device.createComputePipeline(descriptor) -> GPUComputePipeline` —
@@ -1721,6 +1746,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline(
 
     // As the spec: an omitted entry point names the module's only one.
     let entry_point = desc.compute.entry_point.as_deref();
+    let constants = constant_refs(&desc.compute.constants);
 
     register_made(with_handle::<WGPUDevice, _, _>(device_handle, |d| guarded(None, || {
         let pipeline = d.0.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1728,7 +1754,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline(
             layout: layout_ptr.map(|p| unsafe { &*p }),
             module: unsafe { &*module_ptr },
             entry_point,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
             cache: None,
         });
         made(WGPUComputePipeline(pipeline))
@@ -2577,6 +2603,8 @@ struct VertexStateDesc {
     module: i64,
     #[serde(rename = "entryPoint", default)]
     entry_point: Option<String>,
+    #[serde(default, deserialize_with = "de_constants")]
+    constants: Vec<(String, f64)>,
     #[serde(default)]
     buffers: Vec<VertexBufferLayoutDesc>,
 }
@@ -2679,6 +2707,8 @@ struct FragmentStateDesc {
     module: i64,
     #[serde(rename = "entryPoint", default)]
     entry_point: Option<String>,
+    #[serde(default, deserialize_with = "de_constants")]
+    constants: Vec<(String, f64)>,
     targets: Vec<Option<ColorTargetStateDesc>>,
 }
 
@@ -2946,13 +2976,15 @@ unsafe fn build_render_pipeline(
         .unwrap_or_default();
 
     let fragment_entry = desc.fragment.as_ref().and_then(|f| f.entry_point.as_deref());
+    let fragment_constants = desc.fragment.as_ref().map(|f| constant_refs(&f.constants)).unwrap_or_default();
+    let vertex_constants = constant_refs(&desc.vertex.constants);
 
     let fragment_state =
         if let (Some(fmp), Some(_)) = (fragment_module_ptr, desc.fragment.as_ref()) {
             Some(wgpu::FragmentState {
                 module: &*fmp,
                 entry_point: fragment_entry,
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &fragment_constants, ..Default::default() },
                 targets: &fragment_targets,
             })
         } else {
@@ -2965,7 +2997,7 @@ unsafe fn build_render_pipeline(
         vertex: wgpu::VertexState {
             module: &*vertex_module_ptr,
             entry_point: vertex_entry,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: wgpu::PipelineCompilationOptions { constants: &vertex_constants, ..Default::default() },
             buffers: &vertex_buffers,
         },
         primitive,
@@ -3204,6 +3236,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline_async(
             }
         };
         let entry_point = desc.compute.entry_point.as_deref();
+        let constants = constant_refs(&desc.compute.constants);
 
         // As `createRenderPipelineAsync`.
         let outcome = with_handle::<WGPUDevice, _, _>(device_handle, |d| create_or_reason(&d.0, || {
@@ -3212,7 +3245,7 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline_async(
                 layout: layout_ptr.map(|p| unsafe { &*p }),
                 module: unsafe { &*module_ptr },
                 entry_point,
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
                 cache: None,
             })
         }))

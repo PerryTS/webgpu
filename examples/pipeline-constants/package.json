@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-pipeline-constants",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU: a pipeline stage sets its shader overrides through constants.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}
