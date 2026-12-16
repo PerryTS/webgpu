@@ -3480,20 +3480,27 @@ pub extern "C" fn js_webgpu_render_pass_draw_indexed(
 }
 
 /// `pass.setViewport(x, y, w, h, minDepth, maxDepth)`.
+///
+/// The parameters are `f64`: the manifest declares them `number`, which
+/// perry passes as doubles. Declared `f32` here, each read the low half of
+/// a double, which is 0 for any whole number, so every viewport was empty
+/// and the pass drew nothing.
 #[no_mangle]
 pub extern "C" fn js_webgpu_render_pass_set_viewport(
     pass_handle: Handle,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    min_depth: f32,
-    max_depth: f32,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    min_depth: f64,
+    max_depth: f64,
 ) {
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.record(RenderCommand::SetViewport([x, y, w, h, min_depth, max_depth]));
+        pass.record(RenderCommand::SetViewport(
+            [x, y, w, h, min_depth, max_depth].map(|v| v as f32),
+        ));
     });
 }
 

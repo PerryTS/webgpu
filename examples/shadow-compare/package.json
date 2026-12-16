@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-shadow-compare",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU shadow-map sampling: a depth texture read through a comparison sampler.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}
