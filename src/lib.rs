@@ -1335,7 +1335,7 @@ fn missing(objects: &[(Handle, Kind)]) -> Option<String> {
     objects.iter().find_map(|&(h, kind)| {
         let (live, name) = match kind {
             Kind::Buffer => (with_handle::<WGPUBuffer, _, _>(h, |_| ()).is_some(), "GPUBuffer"),
-            Kind::Texture => (with_handle::<WGPUTexture, _, _>(h, |_| ()).is_some(), "GPUTexture"),
+            Kind::Texture => (with_texture(h, |_| ()).is_some(), "GPUTexture"),
             Kind::TextureView => {
                 (with_handle::<WGPUTextureView, _, _>(h, |_| ()).is_some(), "GPUTextureView")
             }
@@ -1343,6 +1343,25 @@ fn missing(objects: &[(Handle, Kind)]) -> Option<String> {
         };
         (!live).then(|| format!("{h} is no live {name} (destroyed, or never made)"))
     })
+}
+
+/// The texture behind a handle: a device texture, or the frame a
+/// `surfaceGetCurrentTexture` handle stands for while it is the surface's
+/// current one (until `surfacePresent`). A browser lets that texture be
+/// copied from like any other, if the surface was configured with
+/// `COPY_SRC`.
+fn with_texture<R>(handle: Handle, f: impl FnOnce(&wgpu::Texture) -> R) -> Option<R> {
+    let mut f = Some(f);
+    if let Some(r) = with_handle::<WGPUTexture, _, _>(handle, |t| (f.take().expect("unused"))(&t.0)) {
+        return Some(r);
+    }
+    with_handle::<WGPUSurfaceTexture, _, _>(handle, |st| {
+        with_handle::<WGPUSurface, _, _>(st.surface_handle, |s| {
+            s.current.lock().as_ref().map(|frame| (f.take().expect("unused"))(&frame.texture))
+        })
+        .flatten()
+    })
+    .flatten()
 }
 
 /// A command the binding refuses on an encoder: a validation error, and
@@ -4215,13 +4234,13 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_copy_texture_to_buffer(
             return;
         }
         let Some(encoder) = ce.open(&mut slot, "copyTextureToBuffer") else { return };
-        let _ = with_handle::<WGPUTexture, _, _>(call.source.texture, |st| {
+        let _ = with_texture(call.source.texture, |st| {
             let _ = with_handle::<WGPUBuffer, _, _>(call.destination.buffer, |db| {
                 let sorigin = call.source.origin.clone().unwrap_or_default();
                 guarded((), || {
                     encoder.copy_texture_to_buffer(
                         wgpu::TexelCopyTextureInfo {
-                            texture: &st.0,
+                            texture: st,
                             mip_level: call.source.mip_level,
                             origin: wgpu::Origin3d {
                                 x: sorigin.x,
@@ -4286,14 +4305,14 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_copy_texture_to_texture(
             return;
         }
         let Some(encoder) = ce.open(&mut slot, "copyTextureToTexture") else { return };
-        let _ = with_handle::<WGPUTexture, _, _>(call.source.texture, |st| {
-            let _ = with_handle::<WGPUTexture, _, _>(call.destination.texture, |dt| {
+        let _ = with_texture(call.source.texture, |st| {
+            let _ = with_texture(call.destination.texture, |dt| {
                 let sorigin = call.source.origin.clone().unwrap_or_default();
                 let dorigin = call.destination.origin.clone().unwrap_or_default();
                 guarded((), || {
                     encoder.copy_texture_to_texture(
                         wgpu::TexelCopyTextureInfo {
-                            texture: &st.0,
+                            texture: st,
                             mip_level: call.source.mip_level,
                             origin: wgpu::Origin3d {
                                 x: sorigin.x,
@@ -4303,7 +4322,7 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_copy_texture_to_texture(
                             aspect: parse_texture_aspect(call.source.aspect.as_deref()),
                         },
                         wgpu::TexelCopyTextureInfo {
-                            texture: &dt.0,
+                            texture: dt,
                             mip_level: call.destination.mip_level,
                             origin: wgpu::Origin3d {
                                 x: dorigin.x,
@@ -4862,6 +4881,13 @@ pub extern "C" fn js_webgpu_surface_get_current_texture(surface_handle: Handle) 
     }
 
     let acquired = with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
+        if s.config.lock().is_none() {
+            eprintln!(
+                "webgpu surfaceGetCurrentTexture: the surface is not configured \
+                 (surfaceConfigure has not run, or its configuration was refused)"
+            );
+            return false;
+        }
         match guarded(wgpu::CurrentSurfaceTexture::Lost, || s.surface.get_current_texture()) {
             wgpu::CurrentSurfaceTexture::Success(st)
             | wgpu::CurrentSurfaceTexture::Suboptimal(st) => {

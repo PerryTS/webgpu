@@ -22,6 +22,14 @@ import {
   queueSubmit,
   devicePushErrorScope,
   devicePopErrorScope,
+  GPUBufferUsage,
+  GPUMapMode,
+  GPUTextureUsage,
+  deviceCreateBuffer,
+  commandEncoderCopyTextureToBuffer,
+  bufferMapAsync,
+  bufferGetMappedRange,
+  bufferUnmap,
 } from "@perryts/webgpu";
 
 const WIDTH = 320;
@@ -59,14 +67,37 @@ check("configure with no such format", unknown !== "", unknown !== "" ? unknown 
 
 // 3. The preferred format, then frames.
 devicePushErrorScope(device, "validation");
-surfaceConfigure(surface, { device, format: preferred, width: WIDTH, height: HEIGHT });
+surfaceConfigure(surface, {
+  device,
+  format: preferred,
+  width: WIDTH,
+  height: HEIGHT,
+  // COPY_SRC, so a frame can be copied out before it is presented.
+  usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+});
 const accepted = await devicePopErrorScope(device);
 check(`configure with ${preferred}`, accepted === "", accepted !== "" ? accepted : "no error");
 
 let frames = 0;
 let attempts = 0;
+// Frame 5 is copied out of the surface's texture before it is presented.
+const copied = deviceCreateBuffer(device, { size: WIDTH * HEIGHT * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+let copyError = "not copied";
 async function finish(): Promise<void> {
   check("frames drawn", frames >= 3, `${frames}`);
+  if (frames >= 5) copyError = await devicePopErrorScope(device);
+  check("copy from the frame", copyError === "", copyError === "" ? "no error" : copyError);
+  if (copyError === "") {
+    await bufferMapAsync(copied, GPUMapMode.READ);
+    const px = bufferGetMappedRange(copied);
+    // The clear colour 0.1, 0.6, 0.2: about 26, 153, 51, in the format's order.
+    const i = ((HEIGHT / 2) * WIDTH + WIDTH / 2) * 4;
+    const red = preferred.indexOf("bgra") === 0 ? px[i + 2] : px[i];
+    const blue = preferred.indexOf("bgra") === 0 ? px[i] : px[i + 2];
+    const ok = Math.abs(red - 26) <= 1 && Math.abs(px[i + 1] - 153) <= 1 && Math.abs(blue - 51) <= 1;
+    check("the copied frame's centre", ok, `${red},${px[i + 1]},${blue} (the clear colour is about 26,153,51)`);
+    bufferUnmap(copied);
+  }
   console.log(failed === 0 ? "PASS" : `FAIL (${failed})`);
   process.exit(failed === 0 ? 0 : 1);
 }
@@ -85,6 +116,14 @@ function drawFrame(): void {
     ],
   });
   renderPassEnd(pass);
+  if (frames === 4) {
+    devicePushErrorScope(device, "validation");
+    commandEncoderCopyTextureToBuffer(enc, {
+      source: { texture: tex },
+      destination: { buffer: copied, bytesPerRow: WIDTH * 4 },
+      size: { width: WIDTH, height: HEIGHT },
+    } as any);
+  }
   queueSubmit(queue, JSON.stringify([commandEncoderFinish(enc)]));
   surfacePresent(surface);
   frames++;

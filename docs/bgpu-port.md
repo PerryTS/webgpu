@@ -47,7 +47,8 @@ These four were added after 0.4.0 and have run on Metal and on Vulkan through Mo
 And in a window:
 - `examples/triangle-macos` draws the triangle;
 - `examples/surface-configure` prints PASS: a format the window does not offer is a validation error naming the
-  ones it does, the surface then gives no frame, and configured with its preferred format it draws.
+  ones it does, the surface then gives no frame, and configured with its preferred format it draws; a frame is
+  copied out of the surface's texture before it is presented (a surface configured with `COPY_SRC`), on Metal.
 
 Both also pass on Direct3D 12 (see below). They are built with `PERRY_FACTS_FAMILY_LINK=0` for now (PerryTS/perry#16897).
 
