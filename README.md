@@ -1,6 +1,6 @@
 # @perryts/webgpu
 
-Native [WebGPU](https://www.w3.org/TR/webgpu/) bindings — backed by [bgpu](https://github.com/Bloom-Engine/engine/tree/main/native/bgpu), the Bloom engine's GPU layer (Metal, Vulkan, Direct3D 12) — for the [Perry TypeScript-to-native compiler](https://github.com/PerryTS/perry).
+Native [WebGPU](https://www.w3.org/TR/webgpu/) bindings — backed by [bgpu](https://github.com/Bloom-Engine/bgpu), the Bloom engine's GPU layer (Metal, Vulkan, Direct3D 12) — for the [Perry TypeScript-to-native compiler](https://github.com/PerryTS/perry).
 
 ## What this is
 
@@ -170,7 +170,7 @@ queueSubmit(queue, JSON.stringify([commandEncoderFinish(enc)]));
 
 ## What's a "spec-faithful" binding
 
-WebGPU is a W3C spec. This package is a **direct binding** to [bgpu](https://github.com/Bloom-Engine/engine/tree/main/native/bgpu), whose API follows wgpu's: every `js_webgpu_*` FFI function is a thin wrapper around the corresponding bgpu method. Two consequences:
+WebGPU is a W3C spec. This package is a **direct binding** to [bgpu](https://github.com/Bloom-Engine/bgpu), whose API follows wgpu's: every `js_webgpu_*` FFI function is a thin wrapper around the corresponding bgpu method. Two consequences:
 
 1. **Bring your shader from a browser**: WGSL is the same. Descriptor shapes (`GPUBufferDescriptor`, `GPURenderPipelineDescriptor`, …) are the same JSON-serialisable objects with identical field names. `GPUBufferUsage.STORAGE` is `0x80` here just like in the browser.
 2. **bgpu's rules are the binding's rules.** bgpu validates what keeps the GPU safe (limits, usage conflicts within a pass), not yet every rule of the spec.
