@@ -1,6 +1,6 @@
 # @perryts/webgpu
 
-Native [WebGPU](https://www.w3.org/TR/webgpu/) bindings — backed by [bgpu](https://github.com/Bloom-Engine/engine/tree/main/native/bgpu), the Bloom engine's GPU layer (Metal, Vulkan, Direct3D 12) — for the [Perry TypeScript-to-native compiler](https://github.com/PerryTS/perry).
+Native [WebGPU](https://www.w3.org/TR/webgpu/) bindings — backed by [bgpu](https://github.com/Bloom-Engine/bgpu), the Bloom engine's GPU layer (Metal, Vulkan, Direct3D 12) — for the [Perry TypeScript-to-native compiler](https://github.com/PerryTS/perry).
 
 ## What this is
 
@@ -170,12 +170,12 @@ queueSubmit(queue, JSON.stringify([commandEncoderFinish(enc)]));
 
 ## What's a "spec-faithful" binding
 
-WebGPU is a W3C spec. This package is a **direct binding** to [bgpu](https://github.com/Bloom-Engine/engine/tree/main/native/bgpu), whose API follows wgpu's: every `js_webgpu_*` FFI function is a thin wrapper around the corresponding bgpu method. Two consequences:
+WebGPU is a W3C spec. This package is a **direct binding** to [bgpu](https://github.com/Bloom-Engine/bgpu), whose API follows wgpu's: every `js_webgpu_*` FFI function is a thin wrapper around the corresponding bgpu method. Two consequences:
 
 1. **Bring your shader from a browser**: WGSL is the same. Descriptor shapes (`GPUBufferDescriptor`, `GPURenderPipelineDescriptor`, …) are the same JSON-serialisable objects with identical field names. `GPUBufferUsage.STORAGE` is `0x80` here just like in the browser.
 2. **bgpu's rules are the binding's rules.** bgpu validates what keeps the GPU safe (limits, usage conflicts within a pass), not yet every rule of the spec.
 
-**On bgpu, today** ([docs/bgpu-port.md](docs/bgpu-port.md) lists every call): verified on macOS (Metal) only. Not available yet, and reported once per process when called: `setBlendConstant`, `setStencilReference`, occlusion queries, a render pipeline's `getBindGroupLayout`, MSAA `resolveTarget`, stencil load/store, `mappedAtCreation`, and write mapping.
+**On bgpu, today** ([docs/bgpu-port.md](docs/bgpu-port.md) lists every call and every backend run): bgpu picks Metal on Apple platforms, Vulkan on Linux and Android, and Direct3D 12 on Windows. The `vulkan` cargo feature picks Vulkan anywhere (set it in your app's `perry.toml`: `[native-library."@perryts/webgpu"] features = ["vulkan"]`). The nine console examples under [`examples/`](examples/) pass on Metal, Vulkan (Linux, Android, MoltenVK) and Direct3D 12; the two window examples pass on Metal and Direct3D 12. bgpu is an alpha, pinned to one exact version; a new alpha is a deliberate update of this package.
 
 The one un-spec-y thing is the **flat function shape**: `deviceCreateBuffer(device, descriptor)` instead of `device.createBuffer(descriptor)`. Same arguments, just receiver-as-first-arg. A class wrapper that restores literal spec parity will land once Perry's compiler grows codegen support for class-method dispatch on registered handles (the "property/method tower used for Web Fetch handles" called out in [#571](https://github.com/PerryTS/perry/issues/571)).
 
@@ -258,17 +258,19 @@ The ergonomic camelCase API (`requestAdapter`, not `js_webgpu_request_adapter`) 
 |----------|----------------------------------|------------------------------------------|---------|
 | macOS    | ✅ implemented & verified (`NSView` → `CAMetalLayer`) | ✅ (`NSView*`) | Metal |
 | iOS      | — (UIKit owns the view) | ✅ (`UIView*`, must be `CAMetalLayer`-backed) | Metal |
-| Windows  | — (create the `HWND` via perry-ui) | ✅ (`HWND`) | DX12 / Vulkan |
+| Windows  | — (create the `HWND` via perry-ui) | ✅ verified (`HWND`) | Direct3D 12 |
 | Android  | — (the framework owns the `Surface`) | ✅ (`ANativeWindow*`) | Vulkan |
 | Linux    | — | ⏳ needs a display handle alongside the window (X11/Wayland) — follow-up | Vulkan |
 
-**macOS is verified end-to-end** — [`examples/triangle-macos`](examples/triangle-macos/) renders a live triangle into a perry-ui window. The other arms compile against their platform window handles but await on-device validation. Mobile and Windows invert view ownership (the toolkit/OS creates the view), so they go through `surfaceFromNativeView` with the toolkit's pointer rather than `requestSurface`. Linux still needs a richer entry point because a single pointer can't carry the X11/Wayland display connection a Vulkan surface also requires.
+**Verified in a window: macOS (Metal) and Windows (Direct3D 12).** [`examples/triangle-macos`](examples/triangle-macos/) draws its triangle into a perry-ui window on both, with the same pixel colours, and [`examples/surface-configure`](examples/surface-configure/) prints PASS on both (Windows: an AMD Radeon 760M under Windows 11, [#8](https://github.com/PerryTS/webgpu/issues/8)). The iOS and Android arms compile against their platform window handles but have not been run on a device. Vulkan on macOS (MoltenVK) needs a bgpu newer than the pinned alpha to draw in a window. Mobile and Windows invert view ownership (the toolkit/OS creates the view), so they go through `surfaceFromNativeView` with the toolkit's pointer rather than `requestSurface`. Linux has no window support yet: a single pointer can't carry the X11/Wayland display connection a Vulkan surface also requires.
 
-**Windows notes** ([PerryTS/perry#5812](https://github.com/PerryTS/perry/issues/5812)), verified with the wgpu backend and not yet tried on bgpu's Direct3D 12:
+**Windows notes** (Direct3D 12 through bgpu; the history is in [PerryTS/perry#5812](https://github.com/PerryTS/perry/issues/5812)):
 
-- **Adapter must be surface-compatible.** d3d12/vulkan reject `surfaceConfigure` unless the adapter was picked against the surface, so pass it: create the surface first, then `requestAdapter(surface)` (see the render example above). Metal doesn't care.
-- **Link libraries.** wgpu's d3d12/gl backends pull `D3DCompile` and `wgl*`; the manifest declares `d3dcompiler` + `opengl32` under `targets.windows.libs` so the link resolves (previously `LNK2019`). Perry ≥ the #5812 build also auto-appends these when a d3d12/vulkan backend is declared.
-- **Mount-aware swapchain (the #5812 "gray window", fixed).** perry-ui creates widget HWNDs under a hidden *message-only* parking window and only reparents them into the real app window when `App()` mounts the body — usually **after** `surfaceConfigure` built the swapchain. Two failure modes followed: presents against the parked (invisible) HWND are never consumed by DWM, so a pre-mount render loop wedges the main thread once the swapchain queue fills (~10 frames — the reported "N frames present fine, then nothing"); and on some driver/DWM combinations a swapchain *created* under the parking window never composites even after the mount. The binding now handles both: `surfaceGetCurrentTexture` returns `0` ("not presentable yet" — same retry contract as macOS's not-yet-on-screen state) while the view is not visible, and on the first acquire after a reparent it recreates the `wgpu::Surface` so the swapchain is rebuilt against the visible window tree. Verified end-to-end on Windows 11 x64 (d3d12). Debug knobs: `PERRY_WEBGPU_DIAG=1` logs per-call window state; `PERRY_WEBGPU_NO_REBIND=1` disables the reparent rebind (bisection only).
+- **Pass the surface to `requestAdapter`.** Create the surface first, then `requestAdapter(surface)` (see the render example above), so the adapter is one that can present to it. Metal doesn't care.
+- **Preferred format.** Direct3D 12 lists `bgra8unorm-srgb` first among a window's formats. `surfaceGetPreferredFormat` answers as `getPreferredCanvasFormat()` does, `bgra8unorm` or `rgba8unorm` where the window offers one and an `-srgb` format only if it offers nothing else, so a shader written for the browser shows the same colours. Asking for an `-srgb` format yourself encodes its output a second time.
+- **Link libraries.** bgpu's Direct3D 12 imports `d3d12.dll` and `dxgi.dll` only. The manifest still lists `d3dcompiler` and `opengl32` under `targets.windows.libs` from the wgpu backend; they are no longer used.
+- **Build perry's Windows libraries together.** A `perry/ui` program crashes at startup if `perry_ui_windows.lib` was built apart from the runtime and standard library, because it then carries a second runtime. perry warns at link time ("the program links two runtimes"); build the three in one cargo invocation.
+- **Mount-aware swapchain.** perry-ui creates widget HWNDs under a hidden *message-only* parking window and reparents them into the app window when `App()` mounts the body, usually **after** `surfaceConfigure`. So `surfaceGetCurrentTexture` returns `0` ("not presentable yet", the same retry contract as macOS's not-yet-on-screen state) while the view is not visible, and on the first acquire after a reparent the binding recreates the surface so the swapchain is built against the visible window tree. Debug knobs: `PERRY_WEBGPU_DIAG=1` logs per-call window state; `PERRY_WEBGPU_NO_REBIND=1` disables the reparent rebind (bisection only).
 
 ## Out of scope
 

@@ -1,6 +1,6 @@
 # @perryts/webgpu on bgpu
 
-The binding's GPU layer is [bgpu](https://github.com/Bloom-Engine/engine/tree/main/native/bgpu), the Bloom
+The binding's GPU layer is [bgpu](https://github.com/Bloom-Engine/bgpu), the Bloom
 engine's own GPU layer, instead of wgpu. bgpu's API follows wgpu 29's names, so `Cargo.toml` imports it under the
 name `wgpu` (`wgpu = { package = "bgpu", version = "=0.1.0-alpha.3" }`, from crates.io), and the port reads as a diff of API differences, not renames.
 The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engine), sections 6 to 8. Its two
@@ -36,7 +36,7 @@ And in a window:
 - `examples/surface-configure` prints PASS: a format the window does not offer is a validation error naming the
   ones it does, the surface then gives no frame, and configured with its preferred format it draws.
 
-They are built with `PERRY_FACTS_FAMILY_LINK=0` for now (PerryTS/perry#16897).
+Both also pass on Direct3D 12 (see below). They are built with `PERRY_FACTS_FAMILY_LINK=0` for now (PerryTS/perry#16897).
 
 perry builds and links every library `panic=abort`, so the binding's `catch_unwind` guards catch nothing under
 perry: a panic in bgpu ends the program. Under `Validation::Full` bgpu reports misuse as validation errors
@@ -48,9 +48,9 @@ Vulkan on any target (in the app's `perry.toml`: `[native-library."@perryts/webg
 - **Vulkan on macOS (MoltenVK):** all nine headless examples print PASS. This found a binding bug Metal hid: a
   pipeline without `multisample` had sample mask 0, which Vulkan honours by drawing nothing.
 - **Windows (Direct3D 12):** all nine print PASS on an AMD Radeon 760M under Windows 11, cross-compiled from macOS
-  (#7). The `.exe`s import `d3d12.dll`, `dxgi.dll`, system DLLs and `VCRUNTIME140.dll`. That run was on the git pin
-  before alpha.3; alpha.3 adds `depth32float-stencil8` on Direct3D 12 and Vulkan, which links but has not run on
-  Windows yet.
+  (#7 on the git pin before alpha.3, #8 on alpha.3, which adds `depth32float-stencil8`). The `.exe`s import
+  `d3d12.dll`, `dxgi.dll`, system DLLs and `VCRUNTIME140.dll`. That adapter offers neither ETC2 nor ASTC, so
+  `features` skips them.
 - **Linux (Vulkan):** all nine print PASS, cross-compiled for `linux-aarch64` and run in an Ubuntu 24.04 VM on Mesa's
   lavapipe (Vulkan 1.4). This found a binding hang the Mac hid; see below.
 - **Android (Vulkan):** all nine print PASS on the Pixel 8 emulator (Android 15, arm64). An Android program starts
@@ -60,7 +60,13 @@ Vulkan on any target (in the app's `perry.toml`: `[native-library."@perryts/webg
   `register_handle` writes to the same table. The binding created objects inside the parent's lookup, which hung
   whenever the new id fell in the parent's shard: within a few objects on a 4-core VM, rarely on a many-core Mac. New
   objects are now registered after the lookup returns; perry-ffi is being made safe for this too.
-- The windowed examples and the Windows surface code (the reparent rebind) have not been tried on these backends.
+- **Windows in a window (#8):** `triangle-macos` draws the triangle with the expected pixels (centre 255,115,25,
+  corner 18,18,23) and `surface-configure` prints PASS, on the same AMD Radeon 760M. Two differences from Metal
+  showed. Direct3D 12 lists `bgra8unorm-srgb` first, so `surfaceGetPreferredFormat` no longer returns the first
+  format: it prefers `bgra8unorm` or `rgba8unorm`, as `getPreferredCanvasFormat()` does. And Direct3D 12 offers
+  `rgba8unorm` for a window, so the example now asks for `r8unorm` as the format no window offers.
+- **Not tried in a window:** Android and iOS. MoltenVK windows need a bgpu after alpha.3 (engine #547). Linux has no
+  window support in the binding.
 
 **Status of the gaps below** (bgpu `0.1.0-alpha.2`): 7 (`destroy()`) closed (#483, #484); 9 (owned passes) closed (#476, #478, #481); 10 (read-only
 depth/stencil) closed (#471, #472, #474); 5 (blend constant) closed (#469, #470); 4 (occlusion queries) closed (#467); 6 (stencil) closed (#465); 3 (render pipeline layouts) closed (#464); 8 (MSAA resolve) closed (#462); 1 closed apart from `map_async` waiting for all submitted
