@@ -7,6 +7,8 @@
  * # Surface coverage
  *
  * - **Adapter / Device / Queue**: requestAdapter, adapterRequestDevice,
+ *   adapterGetFeatures / adapterGetLimits / deviceGetFeatures /
+ *   deviceGetLimits,
  *   adapterDrop, deviceDestroy, devicePoll
  * - **Buffer**: deviceCreateBuffer, bufferDestroy, bufferMapAsync,
  *   bufferGetMappedRange, bufferUnmap
@@ -527,6 +529,7 @@ export interface GPURenderPassDescriptor {
   colorAttachments: (GPURenderPassColorAttachment | null)[];
   depthStencilAttachment?: GPURenderPassDepthStencilAttachment;
   occlusionQuerySet?: GPUQuerySet;
+  timestampWrites?: GPUPassTimestampWrites;
 }
 
 // ─── Query set ────────────────────────────────────────────────────
@@ -591,7 +594,7 @@ export interface GPUImageCopyBuffer extends GPUImageDataLayout {
  * Omitting it (`requestAdapter()`) keeps the surfaceless behaviour, which
  * is fine on Metal but not on d3d12/vulkan.
  */
-export declare function requestAdapter(compatibleSurface?: GPUSurface): Promise<GPUAdapter>;
+export declare function requestAdapter(compatibleSurface?: GPUSurface | undefined): Promise<GPUAdapter>;
 
 /**
  * Equivalent to the spec's `adapter.requestDevice()`. Resolves with
@@ -612,7 +615,68 @@ export declare function adapterRequestDevice(
 export interface GPUDeviceDescriptor {
   label?: string;
   requiredFeatures?: GPUFeatureName[];
+  /**
+   * The spec's `requiredLimits`, by the spec's names. A limit left out is
+   * WebGPU's default (not the adapter's value); one asked for beyond the
+   * adapter's, or a name that is no limit, rejects with an OperationError.
+   */
+  requiredLimits?: Partial<GPUSupportedLimits>;
 }
+
+/** The spec's `GPUSupportedLimits`. */
+export interface GPUSupportedLimits {
+  maxTextureDimension1D: number;
+  maxTextureDimension2D: number;
+  maxTextureDimension3D: number;
+  maxTextureArrayLayers: number;
+  maxBindGroups: number;
+  maxBindingsPerBindGroup: number;
+  maxDynamicUniformBuffersPerPipelineLayout: number;
+  maxDynamicStorageBuffersPerPipelineLayout: number;
+  maxSampledTexturesPerShaderStage: number;
+  maxSamplersPerShaderStage: number;
+  maxStorageBuffersPerShaderStage: number;
+  maxStorageTexturesPerShaderStage: number;
+  maxUniformBuffersPerShaderStage: number;
+  maxUniformBufferBindingSize: number;
+  maxStorageBufferBindingSize: number;
+  minUniformBufferOffsetAlignment: number;
+  minStorageBufferOffsetAlignment: number;
+  maxVertexBuffers: number;
+  maxBufferSize: number;
+  maxVertexAttributes: number;
+  maxVertexBufferArrayStride: number;
+  maxInterStageShaderVariables: number;
+  maxColorAttachments: number;
+  maxColorAttachmentBytesPerSample: number;
+  maxComputeWorkgroupStorageSize: number;
+  maxComputeInvocationsPerWorkgroup: number;
+  maxComputeWorkgroupSizeX: number;
+  maxComputeWorkgroupSizeY: number;
+  maxComputeWorkgroupSizeZ: number;
+  maxComputeWorkgroupsPerDimension: number;
+}
+
+/**
+ * `adapter.features`, as JSON: `JSON.parse` gives the array of feature
+ * names the adapter has, `"core-features-and-limits"` always among them.
+ */
+export declare function adapterGetFeatures(adapter: GPUAdapter): string;
+
+/**
+ * `adapter.limits`, as JSON: `JSON.parse` gives a `GPUSupportedLimits`,
+ * the best a device of this adapter can be asked for.
+ */
+export declare function adapterGetLimits(adapter: GPUAdapter): string;
+
+/** `device.features`, as JSON: the features the device was asked for. */
+export declare function deviceGetFeatures(device: GPUDevice): string;
+
+/**
+ * `device.limits`, as JSON: the limits the device enforces, which are
+ * WebGPU's defaults unless `requiredLimits` raised them.
+ */
+export declare function deviceGetLimits(device: GPUDevice): string;
 
 export type GPUFeatureName =
   | "depth-clip-control"
@@ -626,7 +690,8 @@ export type GPUFeatureName =
   | "rg11b10ufloat-renderable"
   | "bgra8unorm-storage"
   | "float32-filterable"
-  | "dual-source-blending";
+  | "dual-source-blending"
+  | "core-features-and-limits";
 
 /** Free the adapter handle. Idempotent. */
 export declare function adapterDrop(adapter: GPUAdapter): void;
@@ -819,10 +884,29 @@ export declare function querySetDestroy(querySet: GPUQuerySet): void;
 /** `device.createCommandEncoder()` — synchronous. */
 export declare function deviceCreateCommandEncoder(device: GPUDevice): GPUCommandEncoder;
 
-/** `encoder.beginComputePass()` — synchronous. */
+/** `encoder.beginComputePass(descriptor?)` — synchronous. */
 export declare function commandEncoderBeginComputePass(
-  encoder: GPUCommandEncoder
+  encoder: GPUCommandEncoder,
+  descriptor?: GPUComputePassDescriptor
 ): GPUComputePassEncoder;
+
+/** The spec's `GPUComputePassDescriptor`, as far as the binding reads it. */
+export interface GPUComputePassDescriptor {
+  label?: string;
+  timestampWrites?: GPUPassTimestampWrites;
+}
+
+/**
+ * The spec's `GPURenderPassTimestampWrites` and
+ * `GPUComputePassTimestampWrites`: the pass writes the time it began and
+ * the time it ended, in nanoseconds, into a `"timestamp"` query set. Needs
+ * a device asked for `"timestamp-query"`.
+ */
+export interface GPUPassTimestampWrites {
+  querySet: GPUQuerySet;
+  beginningOfPassWriteIndex?: number;
+  endOfPassWriteIndex?: number;
+}
 
 /** `encoder.beginRenderPass(descriptor)` — synchronous. */
 export declare function commandEncoderBeginRenderPass(
@@ -912,6 +996,17 @@ export declare function computePassDispatchWorkgroups(
   z?: number
 ): void;
 
+/**
+ * `pass.dispatchWorkgroupsIndirect(indirectBuffer, indirectOffset)`. The
+ * buffer (usage `INDIRECT`) holds three u32 at the offset: the workgroup
+ * counts in x, y and z.
+ */
+export declare function computePassDispatchWorkgroupsIndirect(
+  pass: GPUComputePassEncoder,
+  indirectBuffer: GPUBuffer,
+  indirectOffset: number
+): void;
+
 /** `pass.end()` — finalises the pass. */
 export declare function computePassEnd(pass: GPUComputePassEncoder): void;
 
@@ -976,6 +1071,28 @@ export declare function renderPassDrawIndexed(
   firstIndex?: number,
   baseVertex?: number,
   firstInstance?: number
+): void;
+
+/**
+ * `pass.drawIndirect(indirectBuffer, indirectOffset)`. The buffer (usage
+ * `INDIRECT`) holds four u32 at the offset: vertexCount, instanceCount,
+ * firstVertex, firstInstance.
+ */
+export declare function renderPassDrawIndirect(
+  pass: GPURenderPassEncoder,
+  indirectBuffer: GPUBuffer,
+  indirectOffset: number
+): void;
+
+/**
+ * `pass.drawIndexedIndirect(indirectBuffer, indirectOffset)`. Five u32 at
+ * the offset: indexCount, instanceCount, firstIndex, baseVertex (an i32),
+ * firstInstance.
+ */
+export declare function renderPassDrawIndexedIndirect(
+  pass: GPURenderPassEncoder,
+  indirectBuffer: GPUBuffer,
+  indirectOffset: number
 ): void;
 
 /** `pass.setViewport(x, y, w, h, minDepth, maxDepth)`. */

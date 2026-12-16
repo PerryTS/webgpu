@@ -30,11 +30,25 @@ device runs with bgpu's full WebGPU validation (`Validation::Full`). Each headle
   timestamp query set and an `unclippedDepth` pipeline are each a validation error naming the feature; a name that
   is no format or no feature is an error; all 42 core formats make a texture, and so do all BC and ASTC formats on
   a device that asks for their feature.
+- `examples/shadow-compare`: a depth texture written in one pass and read in the next through a comparison
+  sampler (`textureSampleCompare`), as a shadow map is: `depth32float` and `depth24plus`, the pipeline's own layout
+  and an explicit one, a clockwise front face with culling and a viewport, and the shadow pass submitted while the
+  main pass is open on another encoder;
+- `examples/limits`: a device asked for nothing has WebGPU's default limits; one asked for the adapter's largest
+  2D texture makes it, and the default device refuses it; a limit beyond the adapter's or a name that is no limit
+  rejects the request; `requestAdapter(undefined)` is accepted;
+- `examples/indirect`: `drawIndirect`, `drawIndexedIndirect` and `dispatchWorkgroupsIndirect` read their arguments
+  from a buffer at an offset; a destroyed indirect buffer is a validation error;
+- `examples/timestamp-writes`: a render pass and a compute pass write when they began and ended into a
+  `"timestamp"` query set (`timestampWrites`); resolved, no time is 0 and no pass ends before it begins.
+
+These four were added after 0.4.0 and have run on Metal and on Vulkan through MoltenVK only (perry `42e9909b2e`).
 
 And in a window:
 - `examples/triangle-macos` draws the triangle;
 - `examples/surface-configure` prints PASS: a format the window does not offer is a validation error naming the
-  ones it does, the surface then gives no frame, and configured with its preferred format it draws.
+  ones it does, the surface then gives no frame, and configured with its preferred format it draws; a frame is
+  copied out of the surface's texture before it is presented (a surface configured with `COPY_SRC`), on Metal.
 
 Both also pass on Direct3D 12 (see below). They are built with `PERRY_FACTS_FAMILY_LINK=0` for now (PerryTS/perry#16897).
 

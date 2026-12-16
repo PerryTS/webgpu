@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-timestamp-writes",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU timestampWrites: when a render pass and a compute pass began and ended.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}
