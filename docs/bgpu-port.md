@@ -40,7 +40,7 @@ device runs with bgpu's full WebGPU validation (`Validation::Full`). Each headle
 - `examples/indirect`: `drawIndirect`, `drawIndexedIndirect` and `dispatchWorkgroupsIndirect` read their arguments
   from a buffer at an offset; a destroyed indirect buffer is a validation error.
 
-These three were added after 0.4.0 and have run on Metal only (perry `42e9909b2e`).
+These three were added after 0.4.0 and have run on Metal and on Vulkan through MoltenVK only (perry `42e9909b2e`).
 
 And in a window:
 - `examples/triangle-macos` draws the triangle;
