@@ -1,6 +1,6 @@
 {
   "name": "@perryts/webgpu",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "WebGPU bindings (spec-faithful, backed by bgpu, the Bloom engine's GPU layer) for the Perry TypeScript-to-native compiler. Run browser-authored shaders + pipelines unmodified under perry.",
   "license": "MIT",
   "types": "src/index.ts",
