@@ -2,7 +2,9 @@
 // shader's `override`s, by name or by `@id`. One compute shader computes
 // value * factor + add (+ 100 when `on`), run with its defaults, with all
 // three overrides set, and in a pipeline that leaves an override without a
-// default unset (a validation error).
+// default unset (a validation error). A render pipeline sets one override
+// in its vertex stage (how wide the quad is) and two in its fragment stage
+// (the colour).
 import {
   GPUBufferUsage,
   GPUMapMode,
@@ -28,6 +30,15 @@ import {
   bufferUnmap,
   devicePushErrorScope,
   devicePopErrorScope,
+  GPUTextureUsage,
+  deviceCreateTexture,
+  textureCreateView,
+  deviceCreateRenderPipeline,
+  commandEncoderBeginRenderPass,
+  renderPassSetPipeline,
+  renderPassDraw,
+  renderPassEnd,
+  commandEncoderCopyTextureToBuffer,
 } from "@perryts/webgpu";
 
 const COUNT = 64;
@@ -112,6 +123,73 @@ const all = await run({ factor: 3, "7": 5, on: true }, (i) => i * 3 + 5 + 100);
 check("by name, by @id, and a boolean", all === "64/64", all);
 const off = await run({ factor: 4, on: false }, (i) => i * 4);
 check("a boolean set false", off === "64/64", off);
+
+// A render pipeline: the vertex stage's `width` says how much of the
+// target a quad covers from the left; the fragment stage's `red` and
+// `green` say its colour. Defaults would give a full-width red quad; the
+// constants give a half-width green one on the blue clear colour.
+const SIZE = 64;
+const drawShader = deviceCreateShaderModule(
+  device,
+  `
+  override width: f32 = 1.0;
+  override red: bool = true;
+  override green: f32 = 0.0;
+  @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let corners = array<vec2f, 6>(vec2f(0, 0), vec2f(1, 0), vec2f(1, 1), vec2f(0, 0), vec2f(1, 1), vec2f(0, 1));
+    let c = corners[i];
+    return vec4f(-1.0 + 2.0 * width * c.x, -1.0 + 2.0 * c.y, 0.0, 1.0);
+  }
+  @fragment fn fs() -> @location(0) vec4f {
+    return vec4f(select(0.0, 1.0, red), green, 0.0, 1.0);
+  }
+`
+);
+const colour = deviceCreateTexture(device, {
+  size: { width: SIZE, height: SIZE },
+  format: "rgba8unorm",
+  usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+});
+const pixelsOut = deviceCreateBuffer(device, { size: SIZE * SIZE * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+devicePushErrorScope(device, "validation");
+const drawPipeline = deviceCreateRenderPipeline(device, {
+  layout: "auto",
+  vertex: { module: drawShader, entryPoint: "vs", constants: { width: 0.5 } },
+  fragment: { module: drawShader, entryPoint: "fs", constants: { red: false, green: 1 }, targets: [{ format: "rgba8unorm" }] },
+  primitive: { topology: "triangle-list" },
+});
+const drawEnc = deviceCreateCommandEncoder(device);
+const drawPass = commandEncoderBeginRenderPass(drawEnc, {
+  colorAttachments: [
+    { view: textureCreateView(colour), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 1, a: 1 } },
+  ],
+});
+renderPassSetPipeline(drawPass, drawPipeline);
+renderPassDraw(drawPass, 6);
+renderPassEnd(drawPass);
+commandEncoderCopyTextureToBuffer(drawEnc, {
+  source: { texture: colour },
+  destination: { buffer: pixelsOut, bytesPerRow: SIZE * 4 },
+  size: { width: SIZE, height: SIZE },
+});
+queueSubmit(queue, JSON.stringify([commandEncoderFinish(drawEnc)]));
+const drawError = await devicePopErrorScope(device);
+check("render pipeline with constants", drawError === "", drawError === "" ? "no error" : drawError);
+await bufferMapAsync(pixelsOut, GPUMapMode.READ);
+const px = bufferGetMappedRange(pixelsOut);
+let left = 0;
+let right = 0;
+for (let y = 0; y < SIZE; y++) {
+  for (let x = 0; x < SIZE; x++) {
+    const i = (y * SIZE + x) * 4;
+    if (x < SIZE / 2 && px[i] === 0 && px[i + 1] === 255 && px[i + 2] === 0) left++;
+    if (x >= SIZE / 2 && px[i] === 0 && px[i + 1] === 0 && px[i + 2] === 255) right++;
+  }
+}
+bufferUnmap(pixelsOut);
+const half = (SIZE * SIZE) / 2;
+check("vertex constant: the quad is half as wide", right === half, `${right}/${half} right of it still the clear colour`);
+check("fragment constants: the quad is green", left === half, `${left}/${half}`);
 
 // An override without a default must be given a value.
 const needy = deviceCreateShaderModule(
