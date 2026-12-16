@@ -4295,13 +4295,16 @@ pub extern "C" fn js_webgpu_surface_get_preferred_format(
 /// `rgba8unorm`, never an `-srgb` format: shaders written for the browser
 /// output sRGB-encoded colours, and an `-srgb` swapchain would encode them a
 /// second time. Direct3D 12 lists `bgra8unorm-srgb` first, so the surface's
-/// first format is not the answer.
+/// first format is not the answer. The answer is always a format the surface
+/// offers, since `configure` refuses any other: failing the two, the first
+/// one that is not `-srgb`, and only a surface with nothing else gets one.
 fn preferred_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
     use wgpu::TextureFormat as F;
     [F::Bgra8Unorm, F::Rgba8Unorm]
         .into_iter()
         .find(|f| formats.contains(f))
-        .or_else(|| formats.first().map(|f| f.remove_srgb_suffix()))
+        .or_else(|| formats.iter().copied().find(|f| !f.is_srgb()))
+        .or_else(|| formats.first().copied())
 }
 
 /// `context.configure(configuration)` — bind the surface to a device and
@@ -4856,7 +4859,9 @@ mod tests {
         let d3d12 = [F::Bgra8UnormSrgb, F::Bgra8Unorm, F::Rgba8Unorm, F::Rgba16Float];
         assert_eq!(preferred_surface_format(&d3d12), Some(F::Bgra8Unorm));
         assert_eq!(preferred_surface_format(&[F::Rgba8UnormSrgb, F::Rgba8Unorm]), Some(F::Rgba8Unorm));
-        assert_eq!(preferred_surface_format(&[F::Bgra8UnormSrgb]), Some(F::Bgra8Unorm));
+        // Never a format the surface does not offer: configure would refuse it.
+        assert_eq!(preferred_surface_format(&[F::Bgra8UnormSrgb, F::Rgba16Float]), Some(F::Rgba16Float));
+        assert_eq!(preferred_surface_format(&[F::Bgra8UnormSrgb]), Some(F::Bgra8UnormSrgb));
         assert_eq!(preferred_surface_format(&[F::Rgba16Float]), Some(F::Rgba16Float));
         assert_eq!(preferred_surface_format(&[]), None);
     }
