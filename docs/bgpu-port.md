@@ -47,12 +47,12 @@ device runs with bgpu's full WebGPU validation (`Validation::Full`). Each headle
   pass; a 3D view with no slice, a slice past the depth and a slice on a 2D view are validation errors;
 - `examples/zero-counts`: an `instanceCount` or workgroup count of 0 does nothing, and an omitted one is 1.
 
-These seven were added after 0.4.0. All pass on Metal and on Vulkan through MoltenVK; the first four also pass on
-Direct3D 12 (#11: 0.4.1 on bgpu alpha.3, AMD Radeon 760M, Windows 11), as does the frame copy in `surface-configure`.
-The last three have not run on Direct3D 12, and none of the seven on Linux or Android.
+These seven were added after 0.4.0. All pass on Metal, on Vulkan through MoltenVK and on Direct3D 12 (#16: 0.4.4 on
+bgpu alpha.5, AMD Radeon 760M, Windows 11), as does the frame copy in `surface-configure`. None of the seven has run on
+Linux or Android.
 
-**On bgpu `0.1.0-alpha.6`** (perry `09c4fea856`): all sixteen console examples and the three window examples pass on Metal
-and on Vulkan through MoltenVK. The other backends below ran on alpha.3 or earlier.
+**On bgpu `0.1.0-alpha.6`** (perry `cd89677e03`): all sixteen console examples and the three window examples pass on Metal
+and on Vulkan through MoltenVK. Direct3D 12 last ran on alpha.5, Linux and Android on alpha.3 or earlier.
 
 And in a window:
 - `examples/triangle-macos` draws the triangle;
@@ -94,7 +94,12 @@ Vulkan on any target (in the app's `perry.toml`: `[native-library."@perryts/webg
 - **Following the view's size:** `surfaceGetViewSize` gives the view's size in device pixels and its scale.
   `examples/surface-resize` configures the surface again when its view changes size, and passes on Metal and MoltenVK
   (scale 2). With `STAY=1`, a window resized to 700x500 points gave 1400x936 pixels (its title bar is 32 points). On
-  Windows, iOS and Android the call compiles and has not run.
+  iOS and Android the call compiles and has not run.
+- **Following the view's size on Windows (#16):** passes at scale 1.5, with two fixes that run needed. Up to 0.4.4 the
+  binding kept the views made from a presented frame, and Direct3D 12 does not resize a swap chain while one is left:
+  every later frame was `Outdated`. The surface now frees a frame's views with the frame (#18), so a view used after
+  `surfacePresent` is a validation error. And perry-ui on Windows did not resize the view itself; that needs a perry
+  with PerryTS/perry#17118.
 - **iOS builds:** bgpu up to alpha.5 does not compile for iOS with `libc` 0.2.190 or newer (`proc_pid_rusage` is
   declared for macOS only there), so 0.4.0 to 0.4.3 of this package do not either. 0.4.4 held `libc` back; alpha.6 has
   the fix. `cargo check` passes for `aarch64-apple-ios` and its simulator; nothing has been linked or run there.
