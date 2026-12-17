@@ -2468,14 +2468,23 @@ pub unsafe extern "C" fn js_webgpu_texture_create_view(
     // A swapchain texture from `surfaceGetCurrentTexture` — the live
     // `SurfaceTexture` lives on the surface (it isn't cloneable), so
     // borrow it back through the parent handle.
-    with_handle::<WGPUSurfaceTexture, _, _>(texture_handle, |st| {
-        with_handle::<WGPUSurface, _, _>(st.surface_handle, |s| {
-            s.current.lock().as_ref().and_then(|frame| make(&frame.texture))
-        })
-        .flatten()
+    let Some(surface_handle) =
+        with_handle::<WGPUSurfaceTexture, _, _>(texture_handle, |st| st.surface_handle)
+    else {
+        return 0;
+    };
+    let Some(view) = with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
+        s.current.lock().as_ref().and_then(|frame| make(&frame.texture))
     })
-    .flatten()
-    .map_or(0, register_handle)
+    .flatten() else {
+        return 0;
+    };
+    // The view holds the frame's image: the surface frees it with the frame.
+    let view_handle = register_handle(view);
+    let _ = with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
+        s.frame_views.lock().push(view_handle)
+    });
+    view_handle
 }
 
 /// `texture.destroy()` — as `buffer.destroy()`: bgpu's destroy, then the
@@ -4503,6 +4512,13 @@ pub struct WGPUSurface {
     /// new acquire / a present can free the previous one and per-frame
     /// handles don't accumulate.
     issued_tex: Mutex<Handle>,
+    /// Views made from the current frame (`textureCreateView` on the
+    /// [`WGPUSurfaceTexture`]). Each owns the swapchain image, so they are
+    /// freed with the frame's handle: at present, at the next acquire, and
+    /// before a configure. Direct3D 12 refuses to resize a swap chain while
+    /// any of its images is still referenced (`ResizeBuffers` gives
+    /// `DXGI_ERROR_INVALID_CALL`), and a program makes one view a frame.
+    frame_views: Mutex<Vec<Handle>>,
     /// Device handle captured by `surfaceConfigure` (0 = unconfigured),
     /// so the swapchain can be re-`configure`d without JS involvement
     /// when the backing window is reparented (see `configured_root`).
@@ -4619,6 +4635,7 @@ pub unsafe extern "C" fn js_webgpu_request_surface(descriptor_ptr: *const String
             config: Mutex::new(None),
             current: Mutex::new(None),
             issued_tex: Mutex::new(0),
+            frame_views: Mutex::new(Vec::new()),
             #[cfg(target_os = "windows")]
             configured_device: Mutex::new(0),
             #[cfg(target_os = "windows")]
@@ -4664,6 +4681,7 @@ pub extern "C" fn js_webgpu_surface_from_native_view(view_ptr: i64) -> Handle {
             config: Mutex::new(None),
             current: Mutex::new(None),
             issued_tex: Mutex::new(0),
+            frame_views: Mutex::new(Vec::new()),
             #[cfg(target_os = "windows")]
             configured_device: Mutex::new(0),
             #[cfg(target_os = "windows")]
@@ -4845,6 +4863,15 @@ pub unsafe extern "C" fn js_webgpu_surface_configure(
         desired_maximum_frame_latency: 2,
     };
 
+    // A frame not presented, and the handles of the last frame, are let go
+    // first: configuring replaces the swapchain's images, which Direct3D 12
+    // does only once nothing refers to them.
+    let prev = with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
+        *s.current.lock() = None;
+        take_frame_handles(s)
+    });
+    free_frame_handles(prev);
+
     let _ = with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
         // Kept as the surface's configuration (for a resize or a rebind)
         // only if bgpu accepted it: a refused one is reported to the
@@ -4945,11 +4972,12 @@ fn rebind_surface_if_reparented(surface_handle: Handle) {
     let swapped = perry_ffi::with_handle_mut::<WGPUSurface, _, _>(surface_handle, |s| {
         *s.current.lock() = None; // stale frame from the old swapchain
         s.surface = new_surface;
-    })
-    .is_some();
-    if !swapped {
+        take_frame_handles(s)
+    });
+    let Some(prev) = swapped else {
         return;
-    }
+    };
+    free_frame_handles(Some(prev));
     let _ = with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
         let device = *s.configured_device.lock();
         let config = s.config.lock().clone();
@@ -5033,18 +5061,35 @@ pub extern "C" fn js_webgpu_surface_get_current_texture(surface_handle: Handle) 
     // Drop a prior frame's handle the caller never presented, so the
     // registry doesn't grow one entry per frame.
     let prev = with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
-        std::mem::replace(&mut *s.issued_tex.lock(), tex_handle)
+        let views = std::mem::take(&mut *s.frame_views.lock());
+        (std::mem::replace(&mut *s.issued_tex.lock(), tex_handle), views)
     });
-    free_surface_texture(prev);
+    free_frame_handles(prev);
     tex_handle
 }
 
-/// Frees a surface's earlier frame handle, taken out under its lookup. Not
-/// inside the lookup: that keeps the table's shard locked (see [`Made`]).
-fn free_surface_texture(prev: Option<Handle>) {
-    if let Some(prev) = prev.filter(|&h| h != 0) {
-        let _ = take_handle::<WGPUSurfaceTexture>(prev);
-        drop_handle(prev);
+/// Takes a surface's frame handles out, under its lookup: the
+/// [`WGPUSurfaceTexture`] issued to JS and the views made from it.
+fn take_frame_handles(s: &WGPUSurface) -> (Handle, Vec<Handle>) {
+    let views = std::mem::take(&mut *s.frame_views.lock());
+    (std::mem::replace(&mut *s.issued_tex.lock(), 0), views)
+}
+
+/// Frees what [`take_frame_handles`] took out. Not inside the surface's
+/// lookup: that keeps the table's shard locked (see [`Made`]). A view used
+/// after this is a validation error, as with a texture destroyed: the spec
+/// destroys a canvas's texture when it is presented.
+fn free_frame_handles(prev: Option<(Handle, Vec<Handle>)>) {
+    let Some((tex, views)) = prev else {
+        return;
+    };
+    for view in views {
+        let _ = take_handle::<WGPUTextureView>(view);
+        drop_handle(view);
+    }
+    if tex != 0 {
+        let _ = take_handle::<WGPUSurfaceTexture>(tex);
+        drop_handle(tex);
     }
 }
 
@@ -5060,9 +5105,9 @@ pub extern "C" fn js_webgpu_surface_present(surface_handle: Handle) {
             #[cfg(target_os = "windows")]
             win32::diag("surfacePresent", s.view_ptr);
         }
-        std::mem::replace(&mut *s.issued_tex.lock(), 0)
+        take_frame_handles(s)
     });
-    free_surface_texture(prev);
+    free_frame_handles(prev);
 }
 
 /// `context.unconfigure()` — drop the swapchain and any in-flight frame.
@@ -5072,9 +5117,9 @@ pub extern "C" fn js_webgpu_surface_unconfigure(surface_handle: Handle) {
     let prev = with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
         *s.current.lock() = None;
         *s.config.lock() = None;
-        std::mem::replace(&mut *s.issued_tex.lock(), 0)
+        take_frame_handles(s)
     });
-    free_surface_texture(prev);
+    free_frame_handles(prev);
 }
 
 /// Release the surface and, if we created its view, the native view too.
@@ -5082,11 +5127,8 @@ pub extern "C" fn js_webgpu_surface_unconfigure(surface_handle: Handle) {
 #[no_mangle]
 pub extern "C" fn js_webgpu_surface_drop(surface_handle: Handle) {
     if let Some(s) = take_handle::<WGPUSurface>(surface_handle) {
-        let prev = *s.issued_tex.lock();
-        if prev != 0 {
-            let _ = take_handle::<WGPUSurfaceTexture>(prev);
-            drop_handle(prev);
-        }
+        *s.current.lock() = None;
+        free_frame_handles(Some(take_frame_handles(&s)));
         if s.owned_view != 0 {
             surface_view::destroy(s.owned_view);
         }
