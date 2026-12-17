@@ -44,7 +44,9 @@ device runs with bgpu's full WebGPU validation (`Validation::Full`). Each headle
 - `examples/pipeline-constants`: a stage's `constants` (compute, vertex and fragment) set the shader's `override`s
   by name, by `@id` and as a boolean; an override with no default and no constant is a validation error.
 
-These five were added after 0.4.0 and have run on Metal and on Vulkan through MoltenVK only.
+These five were added after 0.4.0. All pass on Metal and on Vulkan through MoltenVK; the first four also pass on
+Direct3D 12 (#11: 0.4.1 on bgpu alpha.3, AMD Radeon 760M, Windows 11), as does the frame copy in `surface-configure`.
+`pipeline-constants` has not run on Direct3D 12, and none of the five on Linux or Android.
 
 **On bgpu `0.1.0-alpha.4`** (perry `09c4fea856`): all fourteen console examples and both window examples pass on Metal
 and on Vulkan through MoltenVK. The other backends below ran on earlier alphas; alpha.4 changes no Direct3D 12 code, and
