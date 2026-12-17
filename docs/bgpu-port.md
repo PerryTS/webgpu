@@ -40,9 +40,11 @@ device runs with bgpu's full WebGPU validation (`Validation::Full`). Each headle
 - `examples/indirect`: `drawIndirect`, `drawIndexedIndirect` and `dispatchWorkgroupsIndirect` read their arguments
   from a buffer at an offset; a destroyed indirect buffer is a validation error;
 - `examples/timestamp-writes`: a render pass and a compute pass write when they began and ended into a
-  `"timestamp"` query set (`timestampWrites`); resolved, no time is 0 and no pass ends before it begins.
+  `"timestamp"` query set (`timestampWrites`); resolved, no time is 0 and no pass ends before it begins;
+- `examples/pipeline-constants`: a stage's `constants` (compute, vertex and fragment) set the shader's `override`s
+  by name, by `@id` and as a boolean; an override with no default and no constant is a validation error.
 
-These four were added after 0.4.0 and have run on Metal and on Vulkan through MoltenVK only (perry `42e9909b2e`).
+These five were added after 0.4.0 and have run on Metal and on Vulkan through MoltenVK only (perry `42e9909b2e`).
 
 And in a window:
 - `examples/triangle-macos` draws the triangle;
