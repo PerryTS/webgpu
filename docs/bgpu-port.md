@@ -2,7 +2,7 @@
 
 The binding's GPU layer is [bgpu](https://github.com/Bloom-Engine/bgpu), the Bloom
 engine's own GPU layer, instead of wgpu. bgpu's API follows wgpu 29's names, so `Cargo.toml` imports it under the
-name `wgpu` (`wgpu = { package = "bgpu", version = "=0.1.0-alpha.3" }`, from crates.io), and the port reads as a diff of API differences, not renames.
+name `wgpu` (`wgpu = { package = "bgpu", version = "=0.1.0-alpha.4" }`, from crates.io), and the port reads as a diff of API differences, not renames.
 The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engine), sections 6 to 8. Its two
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
@@ -44,7 +44,11 @@ device runs with bgpu's full WebGPU validation (`Validation::Full`). Each headle
 - `examples/pipeline-constants`: a stage's `constants` (compute, vertex and fragment) set the shader's `override`s
   by name, by `@id` and as a boolean; an override with no default and no constant is a validation error.
 
-These five were added after 0.4.0 and have run on Metal and on Vulkan through MoltenVK only (perry `42e9909b2e`).
+These five were added after 0.4.0 and have run on Metal and on Vulkan through MoltenVK only.
+
+**On bgpu `0.1.0-alpha.4`** (perry `09c4fea856`): all fourteen console examples and both window examples pass on Metal
+and on Vulkan through MoltenVK. The other backends below ran on earlier alphas; alpha.4 changes no Direct3D 12 code, and
+in the Vulkan backend only the surface code.
 
 And in a window:
 - `examples/triangle-macos` draws the triangle;
@@ -81,8 +85,9 @@ Vulkan on any target (in the app's `perry.toml`: `[native-library."@perryts/webg
   showed. Direct3D 12 lists `bgra8unorm-srgb` first, so `surfaceGetPreferredFormat` no longer returns the first
   format: it prefers `bgra8unorm` or `rgba8unorm`, as `getPreferredCanvasFormat()` does. And Direct3D 12 offers
   `rgba8unorm` for a window, so the example now asks for `r8unorm` as the format no window offers.
-- **Not tried in a window:** Android and iOS. MoltenVK windows need a bgpu after alpha.3 (engine #547). Linux has no
-  window support in the binding.
+- **MoltenVK in a window:** works from bgpu alpha.4 (engine #547): `surface-configure` prints PASS and
+  `triangle-macos` shows the same colours as on Metal.
+- **Not tried in a window:** Android and iOS. Linux has no window support in the binding.
 
 **Status of the gaps below** (bgpu `0.1.0-alpha.2`): 7 (`destroy()`) closed (#483, #484); 9 (owned passes) closed (#476, #478, #481); 10 (read-only
 depth/stencil) closed (#471, #472, #474); 5 (blend constant) closed (#469, #470); 4 (occlusion queries) closed (#467); 6 (stencil) closed (#465); 3 (render pipeline layouts) closed (#464); 8 (MSAA resolve) closed (#462); 1 closed apart from `map_async` waiting for all submitted
