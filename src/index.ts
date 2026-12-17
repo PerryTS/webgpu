@@ -627,6 +627,15 @@ export interface GPUDeviceDescriptor {
   requiredLimits?: Partial<GPUSupportedLimits>;
 }
 
+/** What {@link surfaceGetViewSize} returns, once parsed. */
+export interface GPUSurfaceViewSize {
+  /** Device pixels; 0 until the toolkit has laid the view out. */
+  width: number;
+  height: number;
+  /** Device pixels per layout point (2 on most Macs' own displays); `null` on Android. */
+  scale: number | null;
+}
+
 /** The spec's `GPUSupportedLimits`. */
 export interface GPUSupportedLimits {
   maxTextureDimension1D: number;
@@ -1271,6 +1280,14 @@ export declare function surfaceFromNativeView(viewPtr: number): GPUSurface;
  * `@perryts/ui`'s `embedNativeView()` to mount it in the widget tree.
  */
 export declare function surfaceGetViewPtr(surface: GPUSurface): number;
+
+/**
+ * The size of the surface's view now, as JSON: `JSON.parse` gives a
+ * {@link GPUSurfaceViewSize}, or `null` for no such surface. Call it each
+ * frame, and {@link surfaceConfigure} again when it changes, to follow a
+ * resize and to draw at the display's full resolution.
+ */
+export declare function surfaceGetViewSize(surface: GPUSurface): string;
 
 /**
  * The surface's preferred swapchain format for the given adapter —

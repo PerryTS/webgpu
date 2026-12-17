@@ -1,6 +1,6 @@
 {
   "name": "@perryts/webgpu",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "WebGPU bindings (spec-faithful, backed by bgpu, the Bloom engine's GPU layer) for the Perry TypeScript-to-native compiler. Run browser-authored shaders + pipelines unmodified under perry.",
   "license": "MIT",
   "types": "src/index.ts",
@@ -123,6 +123,7 @@
         { "name": "js_webgpu_request_surface",                          "params": ["json"],                                                      "returns": "i64" },
         { "name": "js_webgpu_surface_from_native_view",                 "params": ["i64"],                                                       "returns": "i64" },
         { "name": "js_webgpu_surface_get_view_ptr",                     "params": ["i64"],                                                       "returns": "i64" },
+        { "name": "js_webgpu_surface_get_view_size",                    "params": ["i64"],                                                       "returns": "i64_str" },
         { "name": "js_webgpu_surface_get_preferred_format",             "params": ["i64", "i64"],                                                "returns": "i64_str" },
         { "name": "js_webgpu_surface_configure",                        "params": ["i64", "json"],                                               "returns": "void" },
         { "name": "js_webgpu_surface_get_current_texture",              "params": ["i64"],                                                       "returns": "i64" },

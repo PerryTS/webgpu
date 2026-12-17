@@ -91,6 +91,13 @@ Vulkan on any target (in the app's `perry.toml`: `[native-library."@perryts/webg
   `rgba8unorm` for a window, so the example now asks for `r8unorm` as the format no window offers.
 - **MoltenVK in a window:** works from bgpu alpha.4 (engine #547): `surface-configure` prints PASS and
   `triangle-macos` shows the same colours as on Metal.
+- **Following the view's size:** `surfaceGetViewSize` gives the view's size in device pixels and its scale.
+  `examples/surface-resize` configures the surface again when its view changes size, and passes on Metal and MoltenVK
+  (scale 2). With `STAY=1`, a window resized to 700x500 points gave 1400x936 pixels (its title bar is 32 points). On
+  Windows, iOS and Android the call compiles and has not run.
+- **iOS builds:** bgpu up to alpha.5 does not compile for iOS with `libc` 0.2.190 or newer (`proc_pid_rusage` is
+  declared for macOS only there), so 0.4.0 to 0.4.3 of this package do not either. `Cargo.lock` holds `libc` at 0.2.189
+  until a bgpu with the fix is out; with it `cargo check --target aarch64-apple-ios` passes.
 - **Not tried in a window:** Android and iOS. Linux has no window support in the binding.
 
 **Status of the gaps below** (bgpu `0.1.0-alpha.2`): 7 (`destroy()`) closed (#483, #484); 9 (owned passes) closed (#476, #478, #481); 10 (read-only

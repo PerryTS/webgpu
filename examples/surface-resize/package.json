@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-surface-resize",
+  "private": true,
+  "version": "0.0.0",
+  "description": "On-screen WebGPU: the surface follows its view size in device pixels.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}
