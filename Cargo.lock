@@ -25,9 +25,9 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bgpu"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bb635f85f47f8b6fa1d40c7d1ef749019a106231fca3636bc8aee5c5135263f"
+checksum = "ab59e5bd1ab5193ee1dd9230b248483ad64115727bb10a46d211d4a3bfa24ece"
 dependencies = [
  "ash",
  "bytemuck",

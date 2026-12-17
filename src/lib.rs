@@ -307,12 +307,13 @@ enum ComputeCommand {
     DispatchIndirect(Buffer, u64),
 }
 
-/// View, load, store, and the resolve target if any.
+/// View, load, store, the resolve target if any, and the slice of a 3D view.
 type ColorRecording = (
     wgpu::TextureView,
     wgpu::LoadOp<wgpu::Color>,
     wgpu::StoreOp,
     Option<wgpu::TextureView>,
+    Option<u32>,
 );
 
 /// View, depth load and store, and the stencil's if the pass says them.
@@ -1977,20 +1978,37 @@ pub extern "C" fn js_webgpu_compute_pass_set_bind_group(
     });
 }
 
+/// An optional count whose default is 1 (`instanceCount`, a dispatch's `y`
+/// and `z`). It is a `jsvalue` in the manifest: as an `i32`, an omitted
+/// count and a count of 0 both arrive as 0, and 0 must draw nothing.
+fn count_or_one(value: f64) -> u32 {
+    const UNDEFINED: u64 = 0x7FFC_0000_0000_0001;
+    let bits = value.to_bits();
+    if bits == UNDEFINED {
+        1
+    } else if bits >> 48 == 0x7FFE {
+        // perry's boxed int32.
+        (bits as u32 as i32).max(0) as u32
+    } else {
+        // A NaN is 0, as WebIDL converts it.
+        value as u32
+    }
+}
+
 /// `pass.dispatchWorkgroups(x, y?, z?)` — synchronous. `y` and `z`
-/// default to 1 in the spec; here the caller passes 1 explicitly when
-/// omitting (TS-level wrapper handles the default).
+/// default to 1; a count of 0 dispatches nothing.
 #[no_mangle]
 pub extern "C" fn js_webgpu_compute_pass_dispatch_workgroups(
     pass_handle: Handle,
     x: u32,
-    y: u32,
-    z: u32,
+    y: f64,
+    z: f64,
 ) {
+    let (y, z) = (count_or_one(y), count_or_one(z));
     let _ = with_handle::<WGPUComputePass, _, _>(pass_handle, |cp| {
         let mut slot = cp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        pass.record(ComputeCommand::Dispatch(x.max(1), y.max(1), z.max(1)));
+        pass.record(ComputeCommand::Dispatch(x, y, z));
     });
 }
 
@@ -3279,6 +3297,9 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline_async(
 #[derive(Deserialize)]
 struct RenderPassColorAttachmentDesc {
     view: i64,
+    /// The slice of a 3D view the pass draws into.
+    #[serde(rename = "depthSlice", default)]
+    depth_slice: Option<u32>,
     #[serde(rename = "resolveTarget", default)]
     resolve_target: Option<i64>,
     /// `"clear"` or `"load"` per the spec.
@@ -3422,7 +3443,10 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
     };
     let desc: RenderPassDescriptor = match serde_json::from_str(&json) {
         Ok(d) => d,
-        Err(_) => return 0,
+        Err(e) => {
+            refuse_on_encoder(encoder_handle, "beginRenderPass", e.to_string());
+            return 0;
+        }
     };
 
     // Every view and the occlusion query set must name a live object:
@@ -3507,6 +3531,7 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
                 parse_load_op_color(att.load_op.as_deref(), att.clear_value.as_ref()),
                 parse_store_op(att.store_op.as_deref()),
                 resolve_ptr.map(|r| unsafe { (*r).clone() }),
+                att.depth_slice,
             )),
             _ => None,
         })
@@ -3567,8 +3592,11 @@ pub unsafe extern "C" fn js_webgpu_command_encoder_begin_render_pass(
             let color: Vec<Option<wgpu::ColorTarget<'_>>> = color
                 .iter()
                 .map(|c| {
-                    c.as_ref().map(|(view, load, store, resolve)| {
-                        let target = wgpu::ColorTarget::new(view, *load, *store);
+                    c.as_ref().map(|(view, load, store, resolve, slice)| {
+                        let mut target = wgpu::ColorTarget::new(view, *load, *store);
+                        if let Some(slice) = slice {
+                            target = target.with_depth_slice(*slice);
+                        }
                         match resolve {
                             Some(r) => target.with_resolve_target(r),
                             None => target,
@@ -3762,14 +3790,14 @@ pub unsafe extern "C" fn js_webgpu_render_pass_set_index_buffer(
 pub extern "C" fn js_webgpu_render_pass_draw(
     pass_handle: Handle,
     vertex_count: u32,
-    instance_count: u32,
+    instance_count: f64,
     first_vertex: u32,
     first_instance: u32,
 ) {
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        let inst = instance_count.max(1);
+        let inst = count_or_one(instance_count);
         pass.record(RenderCommand::Draw(
             first_vertex..first_vertex + vertex_count,
             first_instance..first_instance + inst,
@@ -3782,7 +3810,7 @@ pub extern "C" fn js_webgpu_render_pass_draw(
 pub extern "C" fn js_webgpu_render_pass_draw_indexed(
     pass_handle: Handle,
     index_count: u32,
-    instance_count: u32,
+    instance_count: f64,
     first_index: u32,
     base_vertex: i32,
     first_instance: u32,
@@ -3790,7 +3818,7 @@ pub extern "C" fn js_webgpu_render_pass_draw_indexed(
     let _ = with_handle::<WGPURenderPass, _, _>(pass_handle, |rp| {
         let mut slot = rp.0.lock();
         let Some(pass) = slot.as_mut() else { return };
-        let inst = instance_count.max(1);
+        let inst = count_or_one(instance_count);
         pass.record(RenderCommand::DrawIndexed(
             first_index..first_index + index_count,
             base_vertex,
