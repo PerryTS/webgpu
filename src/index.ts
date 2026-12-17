@@ -508,6 +508,8 @@ export interface GPUColor {
 
 export interface GPURenderPassColorAttachment {
   view: GPUTextureView;
+  /** The slice of a `"3d"` view to draw into: required for one, refused for any other view. */
+  depthSlice?: number;
   resolveTarget?: GPUTextureView;
   loadOp?: GPULoadOp;
   storeOp?: GPUStoreOp;

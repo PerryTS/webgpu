@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-depth-slice",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU: render passes draw into single slices of a 3D texture.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}

@@ -2,7 +2,7 @@
 
 The binding's GPU layer is [bgpu](https://github.com/Bloom-Engine/bgpu), the Bloom
 engine's own GPU layer, instead of wgpu. bgpu's API follows wgpu 29's names, so `Cargo.toml` imports it under the
-name `wgpu` (`wgpu = { package = "bgpu", version = "=0.1.0-alpha.4" }`, from crates.io), and the port reads as a diff of API differences, not renames.
+name `wgpu` (`wgpu = { package = "bgpu", version = "=0.1.0-alpha.5" }`, from crates.io), and the port reads as a diff of API differences, not renames.
 The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engine), sections 6 to 8. Its two
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
@@ -42,15 +42,17 @@ device runs with bgpu's full WebGPU validation (`Validation::Full`). Each headle
 - `examples/timestamp-writes`: a render pass and a compute pass write when they began and ended into a
   `"timestamp"` query set (`timestampWrites`); resolved, no time is 0 and no pass ends before it begins;
 - `examples/pipeline-constants`: a stage's `constants` (compute, vertex and fragment) set the shader's `override`s
-  by name, by `@id` and as a boolean; an override with no default and no constant is a validation error.
+  by name, by `@id` and as a boolean; an override with no default and no constant is a validation error;
+- `examples/depth-slice`: passes clear and draw into single slices of a 3D texture (`depthSlice`), two of them in one
+  pass; a 3D view with no slice, a slice past the depth and a slice on a 2D view are validation errors;
+- `examples/zero-counts`: an `instanceCount` or workgroup count of 0 does nothing, and an omitted one is 1.
 
-These five were added after 0.4.0. All pass on Metal and on Vulkan through MoltenVK; the first four also pass on
+These seven were added after 0.4.0. All pass on Metal and on Vulkan through MoltenVK; the first four also pass on
 Direct3D 12 (#11: 0.4.1 on bgpu alpha.3, AMD Radeon 760M, Windows 11), as does the frame copy in `surface-configure`.
-`pipeline-constants` has not run on Direct3D 12, and none of the five on Linux or Android.
+The last three have not run on Direct3D 12, and none of the seven on Linux or Android.
 
-**On bgpu `0.1.0-alpha.4`** (perry `09c4fea856`): all fourteen console examples and both window examples pass on Metal
-and on Vulkan through MoltenVK. The other backends below ran on earlier alphas; alpha.4 changes no Direct3D 12 code, and
-in the Vulkan backend only the surface code.
+**On bgpu `0.1.0-alpha.5`** (perry `09c4fea856`): all sixteen console examples and both window examples pass on Metal
+and on Vulkan through MoltenVK. The other backends below ran on alpha.3 or earlier.
 
 And in a window:
 - `examples/triangle-macos` draws the triangle;

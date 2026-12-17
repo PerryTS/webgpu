@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-zero-counts",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headless WebGPU: a count of 0 draws and dispatches nothing, an omitted one is 1.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}
