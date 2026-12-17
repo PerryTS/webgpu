@@ -175,7 +175,7 @@ WebGPU is a W3C spec. This package is a **direct binding** to [bgpu](https://git
 1. **Bring your shader from a browser**: WGSL is the same. Descriptor shapes (`GPUBufferDescriptor`, `GPURenderPipelineDescriptor`, …) are the same JSON-serialisable objects with identical field names. `GPUBufferUsage.STORAGE` is `0x80` here just like in the browser.
 2. **bgpu's rules are the binding's rules.** bgpu validates what keeps the GPU safe (limits, usage conflicts within a pass), not yet every rule of the spec.
 
-**On bgpu, today** ([docs/bgpu-port.md](docs/bgpu-port.md) lists every call and every backend run): bgpu picks Metal on Apple platforms, Vulkan on Linux and Android, and Direct3D 12 on Windows. The `vulkan` cargo feature picks Vulkan anywhere (set it in your app's `perry.toml`: `[native-library."@perryts/webgpu"] features = ["vulkan"]`). Nine console examples under [`examples/`](examples/) pass on Metal, Vulkan (Linux, Android, MoltenVK) and Direct3D 12; four newer ones (`shadow-compare`, `limits`, `indirect`, `timestamp-writes`) pass on Metal, MoltenVK and Direct3D 12, and `pipeline-constants`, `depth-slice` and `zero-counts` on Metal and MoltenVK. The two window examples pass on Metal and Direct3D 12. bgpu is an alpha, pinned to one exact version; a new alpha is a deliberate update of this package.
+**On bgpu, today** ([docs/bgpu-port.md](docs/bgpu-port.md) lists every call and every backend run): bgpu picks Metal on Apple platforms, Vulkan on Linux and Android, and Direct3D 12 on Windows. The `vulkan` cargo feature picks Vulkan anywhere (set it in your app's `perry.toml`: `[native-library."@perryts/webgpu"] features = ["vulkan"]`). Nine console examples under [`examples/`](examples/) pass on Metal, Vulkan (Linux, Android, MoltenVK) and Direct3D 12; seven newer ones (`shadow-compare`, `limits`, `indirect`, `timestamp-writes`, `pipeline-constants`, `depth-slice`, `zero-counts`) pass on Metal, MoltenVK and Direct3D 12. The three window examples pass on Metal, MoltenVK and Direct3D 12 (`surface-resize` on Windows needs a perry with [PerryTS/perry#17118](https://github.com/PerryTS/perry/pull/17118)). bgpu is an alpha, pinned to one exact version; a new alpha is a deliberate update of this package.
 
 The one un-spec-y thing is the **flat function shape**: `deviceCreateBuffer(device, descriptor)` instead of `device.createBuffer(descriptor)`. Same arguments, just receiver-as-first-arg. A class wrapper that restores literal spec parity will land once Perry's compiler grows codegen support for class-method dispatch on registered handles (the "property/method tower used for Web Fetch handles" called out in [#571](https://github.com/PerryTS/perry/issues/571)).
 
@@ -225,7 +225,8 @@ const format = surfaceGetPreferredFormat(surface, adapter);
 surfaceConfigure(surface, { device, format, width: 800, height: 600 });
 // To follow a resize and draw at full resolution, read
 // JSON.parse(surfaceGetViewSize(surface)) each frame and configure again when
-// it changes: examples/surface-resize.
+// it changes: examples/surface-resize. A view made from a frame's texture is
+// freed by surfacePresent: make a new one each frame.
 
 // …build `pipeline` against `format` exactly as in the browser…
 
