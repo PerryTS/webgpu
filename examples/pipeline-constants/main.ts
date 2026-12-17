@@ -208,4 +208,18 @@ deviceCreateComputePipeline(device, { layout: "auto", compute: { module: needy }
 const unset = await devicePopErrorScope(device);
 check("an override with no default and no constant", unset !== "", unset === "" ? "no error" : unset);
 
+// A constant that is no finite number is refused, not replaced by the
+// shader's default; an undefined one counts as absent.
+async function refusal(constants: any): Promise<string> {
+  devicePushErrorScope(device, "validation");
+  deviceCreateComputePipeline(device, { layout: "auto", compute: { module: shader, constants } });
+  return await devicePopErrorScope(device);
+}
+const nan = await refusal({ factor: NaN });
+check("a NaN constant", nan.includes("factor"), nan === "" ? "no error" : nan);
+const infinite = await refusal({ factor: Infinity });
+check("an infinite constant", infinite.includes("factor"), infinite === "" ? "no error" : infinite);
+const absent = await run({ factor: undefined, "7": 1 } as any, (i) => i * 2 + 1);
+check("an undefined constant", absent === "64/64", absent);
+
 console.log(failed === 0 ? "PASS" : `FAIL (${failed})`);

@@ -1669,15 +1669,19 @@ struct ComputePipelineDescriptor {
 }
 
 /// A stage's `constants`: values for the shader's `override`s, by name or
-/// by `@id` as a decimal string. A boolean is 1 or 0, as in the spec; an
-/// undefined (null) entry is left out.
+/// by `@id` as a decimal string. A boolean is 1 or 0, as in the spec. A
+/// null is refused: JSON has no NaN or Infinity, so those arrive as null,
+/// and skipping one would quietly use the shader's default. (An undefined
+/// entry is not in the JSON at all.)
 fn de_constants<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(String, f64)>, D::Error> {
     use serde::de::Error;
     let map: Option<serde_json::Map<String, serde_json::Value>> = Option::deserialize(d)?;
     let mut out = Vec::new();
     for (name, value) in map.unwrap_or_default() {
         match value {
-            serde_json::Value::Null => {}
+            serde_json::Value::Null => {
+                return Err(D::Error::custom(format!("constants: \"{name}\" is not a finite number")))
+            }
             serde_json::Value::Bool(b) => out.push((name, if b { 1.0 } else { 0.0 })),
             serde_json::Value::Number(n) => out.push((name, n.as_f64().unwrap_or(0.0))),
             other => return Err(D::Error::custom(format!("constants: \"{name}\" is {other}, not a number"))),
@@ -1718,7 +1722,10 @@ pub unsafe extern "C" fn js_webgpu_device_create_compute_pipeline(
     };
     let desc: ComputePipelineDescriptor = match serde_json::from_str(&json) {
         Ok(d) => d,
-        Err(_) => return 0,
+        Err(e) => {
+            report_on(device_handle, format!("createComputePipeline: {e}"));
+            return 0;
+        }
     };
 
     let layout_ptr: Option<*const PipelineLayout> = match &desc.layout {
