@@ -193,7 +193,7 @@ The one un-spec-y thing is the **flat function shape**: `deviceCreateBuffer(devi
 - **Queue**: `submit` / `writeBuffer` / `writeTexture` / `onSubmittedWorkDone` (real device-poll, not a stub)
 - **QuerySet**: `deviceCreateQuerySet` (occlusion + timestamp) / `querySetDestroy`
 - **Error scopes**: `devicePushErrorScope` / `devicePopErrorScope` (bgpu's error scopes, returning `{type, message}` JSON; bgpu reports errors of creating objects)
-- **Surface (on-screen)**: `requestSurface` / `surfaceFromNativeView` / `surfaceGetViewPtr` / `surfaceGetPreferredFormat` / `surfaceConfigure` / `surfaceGetCurrentTexture` / `surfacePresent` / `surfaceUnconfigure` / `surfaceDrop` — render a swapchain into a perry-ui window
+- **Surface (on-screen)**: `requestSurface` / `surfaceFromNativeView` / `surfaceGetViewPtr` / `surfaceGetViewSize` / `surfaceGetPreferredFormat` / `surfaceConfigure` / `surfaceGetCurrentTexture` / `surfacePresent` / `surfaceUnconfigure` / `surfaceDrop` — render a swapchain into a perry-ui window
 
 ## On-screen surface
 
@@ -223,6 +223,9 @@ const { device, queue } = await adapterRequestDevice(adapter);
 
 const format = surfaceGetPreferredFormat(surface, adapter);
 surfaceConfigure(surface, { device, format, width: 800, height: 600 });
+// To follow a resize and draw at full resolution, read
+// JSON.parse(surfaceGetViewSize(surface)) each frame and configure again when
+// it changes: examples/surface-resize.
 
 // …build `pipeline` against `format` exactly as in the browser…
 
@@ -264,7 +267,7 @@ The ergonomic camelCase API (`requestAdapter`, not `js_webgpu_request_adapter`) 
 | Android  | — (the framework owns the `Surface`) | ✅ (`ANativeWindow*`) | Vulkan |
 | Linux    | — | ⏳ needs a display handle alongside the window (X11/Wayland) — follow-up | Vulkan |
 
-**Verified in a window: macOS (Metal) and Windows (Direct3D 12).** [`examples/triangle-macos`](examples/triangle-macos/) draws its triangle into a perry-ui window on both, with the same pixel colours, and [`examples/surface-configure`](examples/surface-configure/) prints PASS on both (Windows: an AMD Radeon 760M under Windows 11, [#8](https://github.com/PerryTS/webgpu/issues/8)). The iOS and Android arms compile against their platform window handles but have not been run on a device. Both examples also pass on macOS with the `vulkan` feature (MoltenVK). Mobile and Windows invert view ownership (the toolkit/OS creates the view), so they go through `surfaceFromNativeView` with the toolkit's pointer rather than `requestSurface`. Linux has no window support yet: a single pointer can't carry the X11/Wayland display connection a Vulkan surface also requires.
+**Verified in a window: macOS (Metal) and Windows (Direct3D 12).** [`examples/triangle-macos`](examples/triangle-macos/) draws its triangle into a perry-ui window on both, with the same pixel colours, and [`examples/surface-configure`](examples/surface-configure/) prints PASS on both (Windows: an AMD Radeon 760M under Windows 11, [#8](https://github.com/PerryTS/webgpu/issues/8)). The iOS and Android arms compile against their platform window handles but have not been run on a device (0.4.0 to 0.4.3 do not compile for iOS; see [docs/bgpu-port.md](docs/bgpu-port.md)). Both examples also pass on macOS with the `vulkan` feature (MoltenVK). Mobile and Windows invert view ownership (the toolkit/OS creates the view), so they go through `surfaceFromNativeView` with the toolkit's pointer rather than `requestSurface`. Linux has no window support yet: a single pointer can't carry the X11/Wayland display connection a Vulkan surface also requires.
 
 **Windows notes** (Direct3D 12 through bgpu; the history is in [PerryTS/perry#5812](https://github.com/PerryTS/perry/issues/5812)):
 

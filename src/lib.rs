@@ -4684,6 +4684,26 @@ pub extern "C" fn js_webgpu_surface_get_view_ptr(surface_handle: Handle) -> i64 
     with_handle::<WGPUSurface, _, _>(surface_handle, |s| s.view_ptr).unwrap_or(0)
 }
 
+/// The size of the surface's native view now, as JSON
+/// `{"width","height","scale"}`: device pixels, and device pixels per
+/// layout point. A program calls it each frame and configures the surface
+/// again when it changes, as a page does with `canvas.width`. The size is
+/// 0 until the toolkit has laid the view out. `scale` is null on Android,
+/// whose `ANativeWindow` does not know it. `null` for no such surface, or
+/// away from the main thread on Apple's systems.
+#[no_mangle]
+pub extern "C" fn js_webgpu_surface_get_view_size(surface_handle: Handle) -> i64 {
+    // The view is asked after the handle table is released.
+    let view_ptr = with_handle::<WGPUSurface, _, _>(surface_handle, |s| s.view_ptr).unwrap_or(0);
+    let json = match surface_view::size(view_ptr) {
+        Some((width, height, scale)) => {
+            serde_json::json!({ "width": width, "height": height, "scale": scale }).to_string()
+        }
+        None => "null".to_string(),
+    };
+    perry_ffi::alloc_string(&json).as_raw() as i64
+}
+
 /// `adapter.features`, as a JSON array of feature names.
 #[no_mangle]
 pub extern "C" fn js_webgpu_adapter_get_features(adapter_handle: Handle) -> i64 {
@@ -5226,6 +5246,91 @@ mod surface_view {
 
     #[cfg(not(target_os = "macos"))]
     pub fn destroy(_view_ptr: i64) {}
+
+    /// A view's width and height in device pixels, and its scale.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub fn size(view_ptr: i64) -> Option<(u32, u32, Option<f64>)> {
+        use objc2::msg_send;
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::{MainThreadMarker, NSRect};
+        if view_ptr == 0 {
+            return None;
+        }
+        if MainThreadMarker::new().is_none() {
+            eprintln!("webgpu surfaceGetViewSize: must be called on the main thread");
+            return None;
+        }
+        let view = view_ptr as *mut AnyObject;
+        // SAFETY: the surface's view is live (the host's promise to
+        // `surfaceFromNativeView`, or our own reference), and this is the
+        // main thread.
+        unsafe {
+            let bounds: NSRect = msg_send![view, bounds];
+            #[cfg(target_os = "macos")]
+            let scale: f64 = {
+                let window: *mut AnyObject = msg_send![view, window];
+                if window.is_null() {
+                    // In no window yet: the screen a new one opens on.
+                    let screen: *mut AnyObject = msg_send![objc2::class!(NSScreen), mainScreen];
+                    if screen.is_null() { 1.0 } else { msg_send![screen, backingScaleFactor] }
+                } else {
+                    msg_send![window, backingScaleFactor]
+                }
+            };
+            #[cfg(target_os = "ios")]
+            let scale: f64 = {
+                let traits: *mut AnyObject = msg_send![view, traitCollection];
+                let scale: f64 = msg_send![traits, displayScale];
+                // 0 is UIKit's "unspecified", before the view is in a window.
+                if scale > 0.0 { scale } else { 1.0 }
+            };
+            let pixels = |points: f64| (points * scale).round().max(0.0) as u32;
+            Some((pixels(bounds.size.width), pixels(bounds.size.height), Some(scale)))
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn size(view_ptr: i64) -> Option<(u32, u32, Option<f64>)> {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+        if view_ptr == 0 {
+            return None;
+        }
+        let hwnd = HWND(view_ptr as *mut std::ffi::c_void);
+        let mut rect = RECT::default();
+        // SAFETY: both calls fail on a window that is gone.
+        let dpi = unsafe {
+            GetClientRect(hwnd, &mut rect).ok()?;
+            GetDpiForWindow(hwnd)
+        };
+        let side = |from: i32, to: i32| (to - from).max(0) as u32;
+        Some((
+            side(rect.left, rect.right),
+            side(rect.top, rect.bottom),
+            (dpi != 0).then(|| dpi as f64 / 96.0),
+        ))
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn size(view_ptr: i64) -> Option<(u32, u32, Option<f64>)> {
+        let window = std::ptr::NonNull::new(view_ptr as *mut ndk::native_window::NativeWindow as *mut _)?;
+        // SAFETY: the host keeps the `ANativeWindow` alive with the surface;
+        // the clone takes and releases a reference of its own.
+        let window = unsafe { ndk::native_window::NativeWindow::clone_from_ptr(window) };
+        Some((window.width().max(0) as u32, window.height().max(0) as u32, None))
+    }
+
+    /// No surface exists on the other systems, so no view does.
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "android"
+    )))]
+    pub fn size(_view_ptr: i64) -> Option<(u32, u32, Option<f64>)> {
+        None
+    }
 
     /// Build `(window, display)` raw handles from a caller-supplied
     /// native view pointer. Returns `None` on platforms whose handle is

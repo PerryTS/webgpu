@@ -79,6 +79,7 @@ objc2-quartz-core = { version = "0.3", features = ["CAMetalLayer", "CALayer"] }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
     "Win32_System_LibraryLoader",
     "Win32_Graphics_Gdi",
 ] }
