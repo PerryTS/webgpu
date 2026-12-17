@@ -26,7 +26,7 @@ perry-ffi = { git = "https://github.com/PerryTS/perry", branch = "main" }
 # wgpu 29. Imported under the name `wgpu` so the port reads as a diff of
 # API differences, not of renames. Pinned exactly: an alpha may change its
 # API between releases (docs/rfc/0004-bgpu.md in Bloom-Engine/engine).
-wgpu = { package = "bgpu", version = "=0.1.0-alpha.5" }
+wgpu = { package = "bgpu", version = "=0.1.0-alpha.6" }
 
 # Async WebGPU methods run inside perry-ffi's `spawn_blocking`; bgpu's
 # futures (`request_adapter`, `request_device`, an error scope's `pop`) are
