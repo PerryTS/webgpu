@@ -49,6 +49,11 @@ parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# WebGL 2 programs as WGSL (src/glsl.rs): naga's GLSL frontend and WGSL
+# writer, on the same naga bgpu compiles WGSL with, and its preprocessor.
+naga = { version = "29", features = ["glsl-in", "wgsl-out"] }
+pp-rs = "0.2"
+
 # On-screen surface (`GPUSurface` / `GPUCanvasContext`). We build a
 # native view per platform and hand its raw handle to bgpu's
 # `create_surface_unsafe`, so we depend on `raw-window-handle` directly

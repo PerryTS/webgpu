@@ -780,6 +780,50 @@ export declare function bufferUnmap(buffer: GPUBuffer): void;
 // ─── Shader module ─────────────────────────────────────────────────
 
 /**
+ * Not in WebGPU: a WebGL 2 program's vertex and fragment shaders (GLSL ES
+ * 3.00, as given to `shaderSource`) translated to WGSL, for a WebGL 2 layer
+ * drawn with WebGPU. `JSON.parse` gives a {@link GLSLTranslation}, or
+ * `{ error }` with the compiler's message.
+ *
+ * What the layer must know to use the result:
+ * - Uniforms of both stages are in one read-only storage buffer at
+ *   binding 0 of group 0, at the offsets listed (a `bool` is stored as an
+ *   `i32`). Textures and samplers are at the bindings listed; an array of
+ *   samplers is one texture per element.
+ * - The vertex shader writes depth in WebGPU's 0..1 and Y upside down, so
+ *   that render targets hold rows in WebGL's order: present the default
+ *   framebuffer flipped, and swap the front face.
+ * - With `points` 1 the vertex shader draws each point as a quad: draw 6
+ *   vertices per point, with every attribute stepping per instance, and set
+ *   the first 8 bytes of the uniform buffer to the viewport's size in
+ *   pixels (two `f32`).
+ */
+export declare function glslToWgsl(vertex: string, fragment: string, points: number): string;
+
+/** What {@link glslToWgsl} returns, once parsed. */
+export interface GLSLTranslation {
+  vertex: string;
+  fragment: string;
+  /** Bytes of the uniform buffer, 0 when there are no uniforms. */
+  uniformSize: number;
+  uniforms: Array<{
+    /** As `getActiveUniform` names it: `lights[0].color`, `weights[0]`. */
+    name: string;
+    type: string;
+    offset: number;
+    /** Elements: more than 1 for an array. */
+    count: number;
+    /** Bytes from one array element to the next. */
+    stride: number;
+    /** Bytes from one matrix column to the next. */
+    columnStride: number;
+  }>;
+  /** A matrix takes one location per column, from `location` on. */
+  attributes: Array<{ name: string; type: string; location: number }>;
+  textures: Array<{ name: string; type: string; textureBinding: number; samplerBinding: number }>;
+}
+
+/**
  * `device.createShaderModule({ code })` — WGSL only (matches the
  * browser spec). `code` is the source string; label / sourceMap /
  * compilationHints are spec-optional and the binding ignores them.

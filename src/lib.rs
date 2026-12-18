@@ -5442,6 +5442,29 @@ mod surface_view {
     }
 }
 
+mod glsl;
+
+/// A WebGL 2 program's two shaders (GLSL ES 3.00) as WGSL, for a WebGL 2
+/// layer drawn with WebGPU (see `glsl.rs`). Returns JSON: `{ vertex,
+/// fragment, uniformSize, uniforms, attributes, textures }`, or `{ error }`
+/// with the compiler's message, as a WebGL program's info log would carry it.
+/// With `points` non-zero the vertex shader draws each point as a quad.
+#[no_mangle]
+pub unsafe extern "C" fn js_webgpu_glsl_to_wgsl(
+    vertex_ptr: *const StringHeader,
+    fragment_ptr: *const StringHeader,
+    points: f64,
+) -> i64 {
+    let json = match (read_str(vertex_ptr), read_str(fragment_ptr)) {
+        (Some(vs), Some(fs)) => match guarded(Err("the translator failed".to_string()), || glsl::translate(&vs, &fs, points != 0.0)) {
+            Ok(t) => serde_json::to_string(&t).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }).to_string()),
+            Err(e) => serde_json::json!({ "error": e }).to_string(),
+        },
+        _ => serde_json::json!({ "error": "a shader is not a string" }).to_string(),
+    };
+    perry_ffi::alloc_string(&json).as_raw() as i64
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
