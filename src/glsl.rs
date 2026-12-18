@@ -785,7 +785,10 @@ pub fn translate(vs: &str, fs: &str, points: bool) -> Result<Translated, String>
             for k in &st.kept {
                 src.push_str(&text(k));
             }
-            if code.iter().any(|t| is(t, "gl_PointCoord")) {
+            if !points {
+                // Not drawn as points: WebGL leaves gl_PointCoord undefined.
+                replace_ident(&mut code, "gl_PointCoord", &lex("vec2(0.5)"));
+            } else if code.iter().any(|t| is(t, "gl_PointCoord")) {
                 src.push_str(&format!("layout(location={point_coord}) in vec2 pointCoord_;\n"));
                 replace_ident(&mut code, "gl_PointCoord", &lex("pointCoord_"));
             }
