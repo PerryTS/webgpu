@@ -794,9 +794,10 @@ export declare function bufferUnmap(buffer: GPUBuffer): void;
  *   that render targets hold rows in WebGL's order: present the default
  *   framebuffer flipped, and swap the front face.
  * - With `points` 1 the vertex shader draws each point as a quad: draw 6
- *   vertices per point, with every attribute stepping per instance, and set
- *   the first 8 bytes of the uniform buffer to the viewport's size in
- *   pixels (two `f32`).
+ *   vertices per point, with every attribute stepping per instance, and
+ *   write the viewport's size in pixels (two `f32`) at `pointViewportOffset`
+ *   in the uniform buffer. The program's own uniforms are at the same
+ *   offsets with `points` 0 or 1.
  */
 export declare function glslToWgsl(vertex: string, fragment: string, points: number): string;
 
@@ -806,6 +807,8 @@ export interface GLSLTranslation {
   fragment: string;
   /** Bytes of the uniform buffer, 0 when there are no uniforms. */
   uniformSize: number;
+  /** With `points` 1: where the viewport's size in pixels goes. */
+  pointViewportOffset?: number;
   uniforms: Array<{
     /** As `getActiveUniform` names it: `lights[0].color`, `weights[0]`. */
     name: string;

@@ -344,6 +344,9 @@ fn parse(src: &str) -> Result<Stage, String> {
 pub struct Reflection {
     /// Bytes of the uniform buffer (binding 0), 0 when there are no uniforms.
     pub uniform_size: u32,
+    /// Drawn as points: where the viewport's size in pixels goes (two `f32`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_viewport_offset: Option<u32>,
     pub uniforms: Vec<UniformInfo>,
     pub attributes: Vec<AttributeInfo>,
     pub textures: Vec<TextureInfo>,
@@ -639,9 +642,6 @@ pub fn translate(vs: &str, fs: &str, points: bool) -> Result<Translated, String>
     }
     let mut bools = HashMap::new();
     let mut block = String::new();
-    if points {
-        block.push_str("vec2 pointViewport_;\n");
-    }
     for (name, ty, arr) in &uniforms {
         if ty == "bool" {
             bools.insert(name.clone(), ());
@@ -649,6 +649,11 @@ pub fn translate(vs: &str, fs: &str, points: bool) -> Result<Translated, String>
         } else {
             block.push_str(&format!("{ty} {name} {};\n", text(arr)));
         }
+    }
+    // Last, so the program's own uniforms have the same offsets drawn as
+    // points or not.
+    if points {
+        block.push_str("vec2 pointViewport_;\n");
     }
     let mut tex_decl = String::new();
     let mut textures = Vec::new();
@@ -816,6 +821,7 @@ pub fn translate(vs: &str, fs: &str, points: bool) -> Result<Translated, String>
             let mut layouter = naga::proc::Layouter::default();
             let _ = layouter.update(module.to_ctx());
             reflection.uniform_size = layouter[g.ty].size;
+            reflection.point_viewport_offset = list.iter().find(|u| u.name.starts_with("pointViewport_")).map(|u| u.offset);
             reflection.uniforms = list.into_iter().filter(|u| !u.name.starts_with("pointViewport_")).collect();
             break;
         }
@@ -889,6 +895,12 @@ void main() {
         let t = translate(VS, &fs, true).unwrap();
         assert!(t.vertex.contains("pointViewport"), "{}", t.vertex);
         assert!(!t.reflection.uniforms.iter().any(|u| u.name.starts_with("pointViewport_")));
+        // The program's uniforms are where they are without points; the viewport comes after them.
+        let plain = translate(VS, &fs, false).unwrap();
+        let offsets = |t: &Translated| t.reflection.uniforms.iter().map(|u| (u.name.clone(), u.offset)).collect::<Vec<_>>();
+        assert_eq!(offsets(&t), offsets(&plain));
+        assert!(t.reflection.point_viewport_offset.unwrap() >= plain.reflection.uniform_size);
+        assert!(plain.reflection.point_viewport_offset.is_none());
     }
 
     #[test]

@@ -123,8 +123,8 @@ function uniforms(t: any, values: { depth: number; size: number; tint: number[];
   const data = new Float32Array(t.uniformSize / 4);
   const ints = new Int32Array(data.buffer);
   if (viewport) {
-    data[0] = SIZE;
-    data[1] = SIZE;
+    data[t.pointViewportOffset / 4] = SIZE;
+    data[t.pointViewportOffset / 4 + 1] = SIZE;
   }
   data[offset(t, "depth") / 4] = values.depth;
   data[offset(t, "size") / 4] = values.size;
