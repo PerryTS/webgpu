@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-glsl-to-wgsl",
+  "private": true,
+  "version": "0.0.0",
+  "description": "WebGL 2 shaders drawn with WebGPU through glslToWgsl.",
+  "dependencies": {
+    "@perryts/webgpu": "*"
+  },
+  "perry": {
+    "allow": {
+      "nativeLibrary": [
+        "@perryts/webgpu"
+      ]
+    }
+  }
+}
