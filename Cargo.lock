@@ -698,7 +698,7 @@ dependencies = [
 [[package]]
 name = "perry-abi"
 version = "0.5.1663"
-source = "git+https://github.com/PerryTS/perry?branch=main#2bb8cbe967b2f73afae849cf4e68b5aa0782dcc0"
+source = "git+https://github.com/PerryTS/perry?branch=main#8facdae7215386dfe2e1fe0a38160b82fb89f825"
 
 [[package]]
 name = "perry-ext-webgpu"
@@ -726,7 +726,7 @@ dependencies = [
 [[package]]
 name = "perry-ffi"
 version = "0.6.0"
-source = "git+https://github.com/PerryTS/perry?branch=main#2bb8cbe967b2f73afae849cf4e68b5aa0782dcc0"
+source = "git+https://github.com/PerryTS/perry?branch=main#8facdae7215386dfe2e1fe0a38160b82fb89f825"
 dependencies = [
  "dashmap",
  "perry-abi",
@@ -736,7 +736,7 @@ dependencies = [
 [[package]]
 name = "perry-native-registration"
 version = "0.5.1663"
-source = "git+https://github.com/PerryTS/perry?branch=main#2bb8cbe967b2f73afae849cf4e68b5aa0782dcc0"
+source = "git+https://github.com/PerryTS/perry?branch=main#8facdae7215386dfe2e1fe0a38160b82fb89f825"
 
 [[package]]
 name = "pin-project-lite"
