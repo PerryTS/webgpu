@@ -437,43 +437,56 @@ pub extern "C" fn js_webgpu_request_adapter(surface: f64) -> *mut Promise {
     let promise = JsPromise::new();
     let raw = promise.as_raw();
 
-    spawn_blocking(move || {
-        // #5812 item 3 — pick the adapter against the target surface when
-        // one is supplied (`surface_handle == 0` means none). On d3d12 /
-        // vulkan the adapter (and the device requested from it) must be
-        // compatible with the surface, or a later `surface.configure`
-        // fails with a "no queue family supports presentation" error;
-        // Metal ignores this. Callers that already hold a surface (the
-        // native pattern: create the view, wrap it, then request the
-        // adapter) pass it here. Holding the surface reference across the
-        // blocking request mirrors `adapterRequestDevice` above.
-        let adapter = if surface_handle == 0 {
+    spawn_blocking(move || match pick_adapter(surface_handle) {
+        Some(h) => promise.resolve(JsValue::from_number(h as f64)),
+        None => promise.reject_string("webgpu requestAdapter: no compatible adapter"),
+    });
+    raw
+}
+
+/// The adapter for `requestAdapter` and `requestAdapterJson`, registered, or None.
+///
+/// #5812 item 3 — pick the adapter against the target surface when one is
+/// supplied (`surface_handle == 0` means none). On d3d12 / vulkan the
+/// adapter (and the device requested from it) must be compatible with the
+/// surface, or a later `surface.configure` fails with a "no queue family
+/// supports presentation" error; Metal ignores this. Callers that already
+/// hold a surface (the native pattern: create the view, wrap it, then
+/// request the adapter) pass it here.
+fn pick_adapter(surface_handle: Handle) -> Option<Handle> {
+    let adapter = if surface_handle == 0 {
+        pollster::block_on(instance().request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        }))
+        .ok()
+    } else {
+        with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
             pollster::block_on(instance().request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
-                compatible_surface: None,
+                compatible_surface: Some(&s.surface),
             }))
             .ok()
-        } else {
-            with_handle::<WGPUSurface, _, _>(surface_handle, |s| {
-                pollster::block_on(instance().request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    force_fallback_adapter: false,
-                    compatible_surface: Some(&s.surface),
-                }))
-                .ok()
-            })
-            .flatten()
-        };
-        match adapter {
-            Some(a) => {
-                let h = register_handle(WGPUAdapter(a));
-                promise.resolve(JsValue::from_number(h as f64));
-            }
-            None => promise.reject_string("webgpu requestAdapter: no compatible adapter"),
-        }
-    });
-    raw
+        })
+        .flatten()
+    };
+    adapter.map(|a| register_handle(WGPUAdapter(a)))
+}
+
+/// `requestAdapter` without the promise, for a program that needs the GPU
+/// while its modules load (a top-level `await` holds back only the modules
+/// that import the awaiting one): `{"adapter": handle}`, or `{"error":
+/// message}`.
+#[no_mangle]
+pub extern "C" fn js_webgpu_request_adapter_json(surface: f64) -> i64 {
+    let surface_handle: Handle = if surface.is_finite() { surface as Handle } else { 0 };
+    let json = match pick_adapter(surface_handle) {
+        Some(h) => serde_json::json!({ "adapter": h }),
+        None => serde_json::json!({ "error": "webgpu requestAdapter: no compatible adapter" }),
+    };
+    perry_ffi::alloc_string(&json.to_string()).as_raw() as i64
 }
 
 /// `adapter.requestDevice(descriptor?) -> Promise<GPUDevice>` — requests
@@ -491,7 +504,57 @@ pub unsafe extern "C" fn js_webgpu_adapter_request_device(
 ) -> *mut Promise {
     let promise = JsPromise::new();
     let raw = promise.as_raw();
+    let (required_features, required_limits) = match device_request(adapter_handle, read_str(descriptor_ptr)) {
+        Ok(r) => r,
+        Err(message) => {
+            promise.reject_string(&message);
+            return raw;
+        }
+    };
+    spawn_blocking(move || match open_device(adapter_handle, required_features, required_limits) {
+        Ok((dev_h, q_h)) => {
+            // Pack as {device, queue}. The object is built on the main
+            // thread: a JS object allocated here, on the worker, lands
+            // in the worker's arena and reads back as `undefined`
+            // fields (perry-ffi `JsPromise::resolve_with`).
+            promise.resolve_with(move || unsafe {
+                let keys = ["device", "queue"];
+                let (packed, shape) = perry_ffi::build_object_shape(&keys);
+                let obj = perry_ffi::js_object_alloc_with_shape(
+                    shape,
+                    keys.len() as u32,
+                    packed.as_ptr(),
+                    packed.len() as u32,
+                );
+                perry_ffi::js_object_set_field(obj, 0, JsValue::from_number(dev_h as f64));
+                perry_ffi::js_object_set_field(obj, 1, JsValue::from_number(q_h as f64));
+                JsValue::from_object_ptr(obj)
+            });
+        }
+        Err(message) => promise.reject_string(&message),
+    });
+    raw
+}
 
+/// `adapterRequestDevice` without the promise (see `js_webgpu_request_adapter_json`):
+/// `{"device": handle, "queue": handle}`, or `{"error": message}`.
+#[no_mangle]
+pub unsafe extern "C" fn js_webgpu_adapter_request_device_json(
+    adapter_handle: Handle,
+    descriptor_ptr: *const StringHeader,
+) -> i64 {
+    let outcome = device_request(adapter_handle, read_str(descriptor_ptr))
+        .and_then(|(features, limits)| open_device(adapter_handle, features, limits));
+    let json = match outcome {
+        Ok((dev_h, q_h)) => serde_json::json!({ "device": dev_h, "queue": q_h }),
+        Err(message) => serde_json::json!({ "error": message }),
+    };
+    perry_ffi::alloc_string(&json.to_string()).as_raw() as i64
+}
+
+/// A device descriptor's features and limits, checked against the adapter: a
+/// feature it lacks, or a name that is no feature, is a TypeError, as the spec says.
+fn device_request(adapter_handle: Handle, json: Option<String>) -> Result<(wgpu::Features, wgpu::Limits), String> {
     #[derive(Deserialize, Default)]
     struct DeviceDescriptor {
         #[serde(rename = "requiredFeatures", default)]
@@ -499,29 +562,20 @@ pub unsafe extern "C" fn js_webgpu_adapter_request_device(
         #[serde(rename = "requiredLimits", default)]
         required_limits: Option<serde_json::Map<String, serde_json::Value>>,
     }
-    let desc: DeviceDescriptor = match read_str(descriptor_ptr) {
+    let desc: DeviceDescriptor = match json {
         Some(json) if !json.is_empty() && json != "undefined" && json != "null" => {
-            match serde_json::from_str(&json) {
-                Ok(d) => d,
-                Err(e) => {
-                    promise.reject_string(&format!("TypeError: requestDevice: {e}"));
-                    return raw;
-                }
-            }
+            serde_json::from_str(&json).map_err(|e| format!("TypeError: requestDevice: {e}"))?
         }
         _ => DeviceDescriptor::default(),
     };
     let mut required_features = wgpu::Features::empty();
     for name in &desc.required_features {
         let Some(feature) = parse_feature(name) else {
-            promise.reject_string(&format!("TypeError: requestDevice: \"{name}\" is not a feature"));
-            return raw;
+            return Err(format!("TypeError: requestDevice: \"{name}\" is not a feature"));
         };
         required_features |= feature;
     }
-    let missing = with_handle::<WGPUAdapter, _, _>(adapter_handle, |a| {
-        required_features - a.0.features()
-    });
+    let missing = with_handle::<WGPUAdapter, _, _>(adapter_handle, |a| required_features - a.0.features());
     if let Some(missing) = missing {
         if !missing.is_empty() {
             let names: Vec<&str> = desc
@@ -530,82 +584,53 @@ pub unsafe extern "C" fn js_webgpu_adapter_request_device(
                 .filter(|n| parse_feature(n).is_some_and(|f| !f.is_empty() && missing.contains(f)))
                 .map(String::as_str)
                 .collect();
-            promise.reject_string(&format!(
-                "TypeError: requestDevice: the adapter does not have {}",
-                names.join(", ")
-            ));
-            return raw;
+            return Err(format!("TypeError: requestDevice: the adapter does not have {}", names.join(", ")));
         }
     }
-
     let asked = desc.required_limits.unwrap_or_default();
-    let required_limits = match with_handle::<WGPUAdapter, _, _>(adapter_handle, |a| {
-        required_limits(&asked, &a.0.limits())
-    }) {
+    let required_limits = match with_handle::<WGPUAdapter, _, _>(adapter_handle, |a| required_limits(&asked, &a.0.limits())) {
         Some(Ok(limits)) => limits,
-        Some(Err(message)) => {
-            promise.reject_string(&message);
-            return raw;
-        }
-        // No such adapter: the request below reports it.
+        Some(Err(message)) => return Err(message),
+        // No such adapter: the request reports it.
         None => wgpu::Limits::defaults(),
     };
+    Ok((required_features, required_limits))
+}
 
-    spawn_blocking(move || {
-        let outcome = with_handle::<WGPUAdapter, _, _>(adapter_handle, |a| {
-            pollster::block_on(a.0.request_device(&wgpu::DeviceDescriptor {
-                label: Some("perry-webgpu-device"),
-                required_features,
-                required_limits: required_limits.clone(),
-                experimental_features: wgpu::ExperimentalFeatures::default(),
-                memory_hints: wgpu::MemoryHints::default(),
-            }))
-        });
-
-        match outcome {
-            Some(Ok((device, queue))) => {
-                // An error no scope catches is reported as a browser does,
-                // on the console, and the program goes on. Without a
-                // handler bgpu ends the process.
-                device.on_uncaptured_error(std::sync::Arc::new(|error: wgpu::Error| {
-                    eprintln!("webgpu uncaptured error: {error}");
-                }));
-                // WebGPU's rules in full, including the ones bgpu's own
-                // renderer skips for speed (a texture drawn to and bound
-                // in one pass): each is a validation error, and a command
-                // buffer with one is refused at submit (engine #482).
-                device.set_validation(wgpu::Validation::Full);
-                let lost = std::sync::Arc::new(Lost::default());
-                let told = lost.clone();
-                device.set_device_lost_callback(move |reason, message| told.tell(reason, message));
-                let dev_h = register_handle(WGPUDevice(device, Mutex::new(Vec::new()), lost));
-                let q_h = register_handle(WGPUQueue {
-                    queue,
-                    device_handle: dev_h,
-                });
-                // Pack as {device, queue}. The object is built on the main
-                // thread: a JS object allocated here, on the worker, lands
-                // in the worker's arena and reads back as `undefined`
-                // fields (perry-ffi `JsPromise::resolve_with`).
-                promise.resolve_with(move || unsafe {
-                    let keys = ["device", "queue"];
-                    let (packed, shape) = perry_ffi::build_object_shape(&keys);
-                    let obj = perry_ffi::js_object_alloc_with_shape(
-                        shape,
-                        keys.len() as u32,
-                        packed.as_ptr(),
-                        packed.len() as u32,
-                    );
-                    perry_ffi::js_object_set_field(obj, 0, JsValue::from_number(dev_h as f64));
-                    perry_ffi::js_object_set_field(obj, 1, JsValue::from_number(q_h as f64));
-                    JsValue::from_object_ptr(obj)
-                });
-            }
-            Some(Err(e)) => promise.reject_string(&format!("webgpu requestDevice: {}", e)),
-            None => promise.reject_string("webgpu requestDevice: invalid adapter handle"),
-        }
+/// Request the device (blocking) and register it and its queue.
+fn open_device(adapter_handle: Handle, required_features: wgpu::Features, required_limits: wgpu::Limits) -> Result<(Handle, Handle), String> {
+    let outcome = with_handle::<WGPUAdapter, _, _>(adapter_handle, |a| {
+        pollster::block_on(a.0.request_device(&wgpu::DeviceDescriptor {
+            label: Some("perry-webgpu-device"),
+            required_features,
+            required_limits: required_limits.clone(),
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+        }))
     });
-    raw
+    match outcome {
+        Some(Ok((device, queue))) => {
+            // An error no scope catches is reported as a browser does,
+            // on the console, and the program goes on. Without a
+            // handler bgpu ends the process.
+            device.on_uncaptured_error(std::sync::Arc::new(|error: wgpu::Error| {
+                eprintln!("webgpu uncaptured error: {error}");
+            }));
+            // WebGPU's rules in full, including the ones bgpu's own
+            // renderer skips for speed (a texture drawn to and bound
+            // in one pass): each is a validation error, and a command
+            // buffer with one is refused at submit (engine #482).
+            device.set_validation(wgpu::Validation::Full);
+            let lost = std::sync::Arc::new(Lost::default());
+            let told = lost.clone();
+            device.set_device_lost_callback(move |reason, message| told.tell(reason, message));
+            let dev_h = register_handle(WGPUDevice(device, Mutex::new(Vec::new()), lost));
+            let q_h = register_handle(WGPUQueue { queue, device_handle: dev_h });
+            Ok((dev_h, q_h))
+        }
+        Some(Err(e)) => Err(format!("webgpu requestDevice: {}", e)),
+        None => Err("webgpu requestDevice: invalid adapter handle".to_string()),
+    }
 }
 
 /// `adapter.drop()` — synchronous handle release. The spec doesn't

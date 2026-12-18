@@ -44,6 +44,8 @@
       "functions": [
         { "name": "js_webgpu_request_adapter",                          "params": ["jsvalue"],                                                   "returns": "promise" },
         { "name": "js_webgpu_adapter_request_device",                   "params": ["i64", "json"],                                               "returns": "promise" },
+        { "name": "js_webgpu_request_adapter_json",                     "params": ["jsvalue"],                                                   "returns": "i64_str" },
+        { "name": "js_webgpu_adapter_request_device_json",              "params": ["i64", "json"],                                               "returns": "i64_str" },
         { "name": "js_webgpu_adapter_get_features",                     "params": ["i64"],                                                       "returns": "i64_str" },
         { "name": "js_webgpu_adapter_get_limits",                       "params": ["i64"],                                                       "returns": "i64_str" },
         { "name": "js_webgpu_device_get_features",                      "params": ["i64"],                                                       "returns": "i64_str" },

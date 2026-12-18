@@ -612,6 +612,22 @@ export declare function adapterRequestDevice(
 ): Promise<{ device: GPUDevice; queue: GPUQueue }>;
 
 /**
+ * `requestAdapter` without the promise, for a program that needs the GPU
+ * while its modules load (a top-level `await` holds back only the modules
+ * that import the awaiting one; a page's own scripts, which don't, would
+ * run before the device is there). Returns JSON: `{"adapter": handle}`, or
+ * `{"error": message}` where the promise would reject.
+ */
+export declare function requestAdapterJson(compatibleSurface?: GPUSurface | undefined): string;
+
+/**
+ * `adapterRequestDevice` without the promise (see `requestAdapterJson`).
+ * Returns JSON: `{"device": handle, "queue": handle}`, or `{"error":
+ * message}` where the promise would reject.
+ */
+export declare function adapterRequestDeviceJson(adapter: GPUAdapter, descriptor?: GPUDeviceDescriptor): string;
+
+/**
  * The spec's `GPUDeviceDescriptor`, as far as the binding reads it. A
  * required feature the adapter does not have, or a name that is no
  * feature, rejects the request with a TypeError, as the spec says.
