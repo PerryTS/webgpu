@@ -41,6 +41,7 @@
   "perry": {
     "nativeLibrary": {
       "abiVersion": "0.5",
+      "programAccess": "handed",
       "functions": [
         { "name": "js_webgpu_request_adapter",                          "params": ["jsvalue"],                                                   "returns": "promise" },
         { "name": "js_webgpu_adapter_request_device",                   "params": ["i64", "json"],                                               "returns": "promise" },
