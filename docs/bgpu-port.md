@@ -2,7 +2,7 @@
 
 The binding's GPU layer is [bgpu](https://github.com/Bloom-Engine/bgpu), the Bloom
 engine's own GPU layer, instead of wgpu. bgpu's API follows wgpu 29's names, so `Cargo.toml` imports it under the
-name `wgpu` (`wgpu = { package = "bgpu", version = "=0.1.0-alpha.6" }`, from crates.io), and the port reads as a diff of API differences, not renames.
+name `wgpu` (`wgpu = { package = "bgpu", version = "=0.1.0-alpha.7" }`, from crates.io), and the port reads as a diff of API differences, not renames.
 The plan bgpu follows is RFC 0004 (`docs/rfc/0004-bgpu.md` in Bloom-Engine/engine), sections 6 to 8. Its two
 layers for exactly this program, `bgpu-webgpu` and `bgpu-wgpu`, do not exist yet. This binding is written
 against bgpu itself.
