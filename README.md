@@ -288,7 +288,7 @@ Out of scope for this version — every adapter/device is freshly allocated. The
 
 ## Versioning
 
-Pre-1.0. The `perry.nativeLibrary.abiVersion` (currently `0.5`) is a hard pin against Perry's perry-ffi ABI — bump in lockstep with the Perry release that the bindings target.
+Pre-1.0. The `perry.nativeLibrary.abiVersion` (currently `0.6`) is a hard pin against Perry's perry-ffi ABI — bump in lockstep with the Perry release that the bindings target.
 
 ## License
 

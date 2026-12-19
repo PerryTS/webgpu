@@ -12,7 +12,7 @@ readme = "README.md"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-# Tracks the perry-ffi v0.5 ABI surface published from the
+# Tracks the perry-ffi v0.6 ABI surface published from the
 # `PerryTS/perry` workspace. Pinned to a git rev rather than a
 # crates.io release until perry-ffi is published on crates.io —
 # same model as iroh-bindings.
