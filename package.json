@@ -40,12 +40,12 @@
   },
   "perry": {
     "nativeLibrary": {
-      "abiVersion": "0.5",
+      "abiVersion": "0.6",
       "programAccess": "handed",
       "functions": [
-        { "name": "js_webgpu_request_adapter",                          "params": ["jsvalue"],                                                   "returns": "promise" },
-        { "name": "js_webgpu_adapter_request_device",                   "params": ["i64", "json"],                                               "returns": "promise" },
-        { "name": "js_webgpu_request_adapter_json",                     "params": ["jsvalue"],                                                   "returns": "i64_str" },
+        { "name": "js_webgpu_request_adapter",                          "params": ["number?"],                                                   "returns": "promise<f64>" },
+        { "name": "js_webgpu_adapter_request_device",                   "params": ["i64", "json"],                                               "returns": "promise<json>" },
+        { "name": "js_webgpu_request_adapter_json",                     "params": ["number?"],                                                   "returns": "i64_str" },
         { "name": "js_webgpu_adapter_request_device_json",              "params": ["i64", "json"],                                               "returns": "i64_str" },
         { "name": "js_webgpu_adapter_get_features",                     "params": ["i64"],                                                       "returns": "i64_str" },
         { "name": "js_webgpu_adapter_get_limits",                       "params": ["i64"],                                                       "returns": "i64_str" },
@@ -53,11 +53,11 @@
         { "name": "js_webgpu_device_get_limits",                        "params": ["i64"],                                                       "returns": "i64_str" },
         { "name": "js_webgpu_adapter_drop",                             "params": ["i64"],                                                       "returns": "void" },
         { "name": "js_webgpu_device_destroy",                           "params": ["i64"],                                                       "returns": "void" },
-        { "name": "js_webgpu_device_lost",                              "params": ["i64"],                                                       "returns": "promise" },
+        { "name": "js_webgpu_device_lost",                              "params": ["i64"],                                                       "returns": "promise<string>" },
         { "name": "js_webgpu_device_poll",                              "params": ["i64"],                                                       "returns": "void" },
         { "name": "js_webgpu_device_create_buffer",                     "params": ["i64", "json"],                                               "returns": "i64" },
         { "name": "js_webgpu_buffer_destroy",                           "params": ["i64"],                                                       "returns": "void" },
-        { "name": "js_webgpu_buffer_map_async",                         "params": ["i64", "i32", "number", "number"],                            "returns": "promise" },
+        { "name": "js_webgpu_buffer_map_async",                         "params": ["i64", "i32", "number", "number"],                            "returns": "promise<void>" },
         { "name": "js_webgpu_buffer_get_mapped_range",                  "params": ["i64", "number", "number"],                                   "returns": "jsvalue" },
         { "name": "js_webgpu_buffer_unmap",                             "params": ["i64"],                                                       "returns": "void" },
         { "name": "js_webgpu_device_create_shader_module",              "params": ["i64", "string"],                                             "returns": "i64" },
@@ -67,11 +67,11 @@
         { "name": "js_webgpu_device_create_bind_group",                 "params": ["i64", "json"],                                               "returns": "i64" },
 
         { "name": "js_webgpu_device_create_compute_pipeline",           "params": ["i64", "json"],                                               "returns": "i64" },
-        { "name": "js_webgpu_device_create_compute_pipeline_async",     "params": ["i64", "json"],                                               "returns": "promise" },
+        { "name": "js_webgpu_device_create_compute_pipeline_async",     "params": ["i64", "json"],                                               "returns": "promise<f64>" },
         { "name": "js_webgpu_compute_pipeline_get_bind_group_layout",   "params": ["i64", "i32"],                                                "returns": "i64" },
 
         { "name": "js_webgpu_device_create_render_pipeline",            "params": ["i64", "json"],                                               "returns": "i64" },
-        { "name": "js_webgpu_device_create_render_pipeline_async",      "params": ["i64", "json"],                                               "returns": "promise" },
+        { "name": "js_webgpu_device_create_render_pipeline_async",      "params": ["i64", "json"],                                               "returns": "promise<f64>" },
         { "name": "js_webgpu_render_pipeline_get_bind_group_layout",    "params": ["i64", "i32"],                                                "returns": "i64" },
 
         { "name": "js_webgpu_device_create_texture",                    "params": ["i64", "json"],                                               "returns": "i64" },
@@ -95,7 +95,7 @@
         { "name": "js_webgpu_compute_pass_set_pipeline",                "params": ["i64", "i64"],                                                "returns": "void" },
         { "name": "js_webgpu_compute_pass_set_bind_group",              "params": ["i64", "i32", "i64"],                                         "returns": "void" },
         { "name": "js_webgpu_compute_pass_set_bind_group_dyn",          "params": ["i64", "i32", "i64", "string"],                               "returns": "void" },
-        { "name": "js_webgpu_compute_pass_dispatch_workgroups",         "params": ["i64", "i32", "jsvalue", "jsvalue"],                          "returns": "void" },
+        { "name": "js_webgpu_compute_pass_dispatch_workgroups",         "params": ["i64", "i32", "number?", "number?"],                          "returns": "void" },
         { "name": "js_webgpu_compute_pass_dispatch_workgroups_indirect", "params": ["i64", "i64", "number"],                                     "returns": "void" },
         { "name": "js_webgpu_compute_pass_end",                         "params": ["i64"],                                                       "returns": "void" },
 
@@ -104,8 +104,8 @@
         { "name": "js_webgpu_render_pass_set_bind_group_dyn",           "params": ["i64", "i32", "i64", "string"],                               "returns": "void" },
         { "name": "js_webgpu_render_pass_set_vertex_buffer",            "params": ["i64", "i32", "i64", "number", "number"],                    "returns": "void" },
         { "name": "js_webgpu_render_pass_set_index_buffer",             "params": ["i64", "i64", "string", "number", "number"],                 "returns": "void" },
-        { "name": "js_webgpu_render_pass_draw",                         "params": ["i64", "i32", "jsvalue", "i32", "i32"],                       "returns": "void" },
-        { "name": "js_webgpu_render_pass_draw_indexed",                 "params": ["i64", "i32", "jsvalue", "i32", "i32", "i32"],                "returns": "void" },
+        { "name": "js_webgpu_render_pass_draw",                         "params": ["i64", "i32", "number?", "i32", "i32"],                       "returns": "void" },
+        { "name": "js_webgpu_render_pass_draw_indexed",                 "params": ["i64", "i32", "number?", "i32", "i32", "i32"],                "returns": "void" },
         { "name": "js_webgpu_render_pass_draw_indirect",                "params": ["i64", "i64", "number"],                                      "returns": "void" },
         { "name": "js_webgpu_render_pass_draw_indexed_indirect",        "params": ["i64", "i64", "number"],                                      "returns": "void" },
         { "name": "js_webgpu_render_pass_set_viewport",                 "params": ["i64", "number", "number", "number", "number", "number", "number"], "returns": "void" },
@@ -117,12 +117,12 @@
         { "name": "js_webgpu_render_pass_end",                          "params": ["i64"],                                                       "returns": "void" },
 
         { "name": "js_webgpu_queue_submit",                             "params": ["i64", "string"],                                             "returns": "void" },
-        { "name": "js_webgpu_queue_write_buffer",                       "params": ["i64", "i64", "number", "ptr"],                               "returns": "void" },
-        { "name": "js_webgpu_queue_write_texture",                      "params": ["i64", "json", "ptr"],                                        "returns": "void" },
-        { "name": "js_webgpu_queue_on_submitted_work_done",             "params": ["i64"],                                                       "returns": "promise" },
+        { "name": "js_webgpu_queue_write_buffer",                       "params": ["i64", "i64", "number", "bytes"],                             "returns": "void" },
+        { "name": "js_webgpu_queue_write_texture",                      "params": ["i64", "json", "bytes"],                                      "returns": "void" },
+        { "name": "js_webgpu_queue_on_submitted_work_done",             "params": ["i64"],                                                       "returns": "promise<void>" },
 
         { "name": "js_webgpu_device_push_error_scope",                  "params": ["i64", "string"],                                             "returns": "void" },
-        { "name": "js_webgpu_device_pop_error_scope",                   "params": ["i64"],                                                       "returns": "promise" },
+        { "name": "js_webgpu_device_pop_error_scope",                   "params": ["i64"],                                                       "returns": "promise<string>" },
 
         { "name": "js_webgpu_request_surface",                          "params": ["json"],                                                      "returns": "i64" },
         { "name": "js_webgpu_surface_from_native_view",                 "params": ["i64"],                                                       "returns": "i64" },

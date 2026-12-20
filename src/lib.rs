@@ -54,7 +54,7 @@
 
 use perry_ffi::{
     drop_handle, register_handle, spawn_blocking, take_handle, with_handle,
-    BufferHeader, Handle, JsPromise, JsValue, Promise, StringHeader,
+    Handle, JsPromise, JsValue, Promise, StringHeader,
 };
 
 use parking_lot::Mutex;
@@ -429,11 +429,12 @@ pub struct WGPUQuerySet(pub wgpu::QuerySet, pub u32);
 /// this to `null` if literal spec parity matters.
 #[no_mangle]
 pub extern "C" fn js_webgpu_request_adapter(surface: f64) -> *mut Promise {
-    // A `jsvalue` in the manifest, not a handle: `requestAdapter(undefined)`
-    // is how a program written for the browser passes "no options", and
-    // perry refuses `undefined` for a handle or number parameter. A value
-    // that is no number arrives as a NaN.
-    let surface_handle: Handle = if surface.is_finite() { surface as Handle } else { 0 };
+    // A `number?` in the manifest, not a handle: `requestAdapter(undefined)`
+    // is how a program written for the browser passes "no options".
+    let surface_handle: Handle = match perry_ffi::optional_number(surface) {
+        Some(n) if n.is_finite() => n as Handle,
+        _ => 0,
+    };
     let promise = JsPromise::new();
     let raw = promise.as_raw();
 
@@ -481,7 +482,10 @@ fn pick_adapter(surface_handle: Handle) -> Option<Handle> {
 /// message}`.
 #[no_mangle]
 pub extern "C" fn js_webgpu_request_adapter_json(surface: f64) -> i64 {
-    let surface_handle: Handle = if surface.is_finite() { surface as Handle } else { 0 };
+    let surface_handle: Handle = match perry_ffi::optional_number(surface) {
+        Some(n) if n.is_finite() => n as Handle,
+        _ => 0,
+    };
     let json = match pick_adapter(surface_handle) {
         Some(h) => serde_json::json!({ "adapter": h }),
         None => serde_json::json!({ "error": "webgpu requestAdapter: no compatible adapter" }),
@@ -2004,20 +2008,11 @@ pub extern "C" fn js_webgpu_compute_pass_set_bind_group(
 }
 
 /// An optional count whose default is 1 (`instanceCount`, a dispatch's `y`
-/// and `z`). It is a `jsvalue` in the manifest: as an `i32`, an omitted
+/// and `z`). It is a `number?` in the manifest: as an `i32`, an omitted
 /// count and a count of 0 both arrive as 0, and 0 must draw nothing.
 fn count_or_one(value: f64) -> u32 {
-    const UNDEFINED: u64 = 0x7FFC_0000_0000_0001;
-    let bits = value.to_bits();
-    if bits == UNDEFINED {
-        1
-    } else if bits >> 48 == 0x7FFE {
-        // perry's boxed int32.
-        (bits as u32 as i32).max(0) as u32
-    } else {
-        // A NaN is 0, as WebIDL converts it.
-        value as u32
-    }
+    // A NaN is 0, as WebIDL converts it.
+    perry_ffi::optional_number(value).map_or(1, |n| n as u32)
 }
 
 /// `pass.dispatchWorkgroups(x, y?, z?)` — synchronous. `y` and `z`
@@ -2121,25 +2116,24 @@ pub unsafe extern "C" fn js_webgpu_queue_submit(
 }
 
 /// `queue.writeBuffer(buffer, bufferOffset, data) -> undefined` —
-/// synchronous. `data` is a Perry-runtime `Buffer` or `Uint8Array`;
+/// synchronous. `data` is a `bytes` span (any `ArrayBuffer` or view);
 /// the bytes are copied into the staging path — no aliasing with the
 /// caller's data once this returns.
 ///
 /// # Safety
 ///
-/// `data_ptr` must be null or a Perry-runtime `BufferHeader`.
+/// `data`, `data_len` must be the `bytes` parameter of this call.
 #[no_mangle]
 pub unsafe extern "C" fn js_webgpu_queue_write_buffer(
     queue_handle: Handle,
     buffer_handle: Handle,
     buffer_offset: f64,
-    data_ptr: *const BufferHeader,
+    data: *const u8,
+    data_len: usize,
 ) {
     // perry-ffi lends the bytes for a scope in which no GC runs.
     perry_ffi::bytes::no_gc(|scope| {
-        let Some(bytes) = perry_ffi::read_buffer_bytes(data_ptr, scope) else {
-            return;
-        };
+        let bytes = unsafe { perry_ffi::bytes::param(data, data_len, scope) };
         let _ = with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
             if let Some(why) = missing(&[(buffer_handle, Kind::Buffer)]) {
                 report_on(q.device_handle, format!("writeBuffer: {why}"));
@@ -4183,13 +4177,14 @@ struct WriteTextureCall {
 ///
 /// # Safety
 ///
-/// `descriptor_ptr` must be a Perry-runtime `StringHeader`; `data_ptr`
-/// must be null or a Perry-runtime `BufferHeader`.
+/// `descriptor_ptr` must be a Perry-runtime `StringHeader`; `data`,
+/// `data_len` must be the `bytes` parameter of this call.
 #[no_mangle]
 pub unsafe extern "C" fn js_webgpu_queue_write_texture(
     queue_handle: Handle,
     descriptor_ptr: *const StringHeader,
-    data_ptr: *const BufferHeader,
+    data: *const u8,
+    data_len: usize,
 ) {
     let Some(json) = read_str(descriptor_ptr) else {
         return;
@@ -4200,9 +4195,7 @@ pub unsafe extern "C" fn js_webgpu_queue_write_texture(
     };
     // perry-ffi lends the bytes for a scope in which no GC runs.
     perry_ffi::bytes::no_gc(|scope| {
-        let Some(bytes) = perry_ffi::read_buffer_bytes(data_ptr, scope) else {
-            return;
-        };
+        let bytes = unsafe { perry_ffi::bytes::param(data, data_len, scope) };
 
         let _ = with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
             if let Some(why) = missing(&[(call.destination.texture, Kind::Texture)]) {
