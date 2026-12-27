@@ -59,6 +59,7 @@ use perry_ffi::{
 
 use parking_lot::Mutex;
 use serde::Deserialize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 // bgpu, imported under the name `wgpu` (Cargo.toml): its API follows wgpu 29.
 use wgpu::{
@@ -158,6 +159,106 @@ impl Lost {
 pub struct WGPUQueue {
     pub queue: Queue,
     pub device_handle: Handle,
+    pub pace: std::sync::Arc<Pace>,
+}
+
+/// Submissions that may be unfinished before `submit` waits for the oldest.
+/// Each holds at least a 1 MB staging block if it carries a `writeBuffer`, so
+/// a program that outruns the GPU would otherwise grow without bound.
+const MAX_IN_FLIGHT: u64 = 8;
+/// A wait in `submit` ends after this even if nothing finished: a hung GPU
+/// must not hang the program.
+const MAX_SUBMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long nothing is submitted before the collector looks for finished work.
+const COLLECT_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Counts a queue's submissions and frees the finished ones. bgpu frees what a
+/// submission held only in a later submit or poll, so without the collector
+/// thread the last ones would stay for as long as the program idles.
+///
+/// Both waits look with `PollType::Poll` instead of blocking on a submission:
+/// another thread's poll may recycle the fence a blocking wait is on (Vulkan).
+pub struct Pace {
+    device: Device,
+    sent: AtomicU64,
+    done: std::sync::Arc<AtomicU64>,
+    collector: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<()>>>,
+}
+
+impl Pace {
+    fn new(device: Device) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            device,
+            sent: AtomicU64::new(0),
+            done: Default::default(),
+            collector: Default::default(),
+        })
+    }
+
+    fn in_flight(&self) -> u64 {
+        let done = self.done.load(Ordering::Acquire);
+        self.sent.load(Ordering::Acquire).saturating_sub(done)
+    }
+
+    fn look(&self) {
+        // The collector thread has no pool of its own.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        objc2::rc::autoreleasepool(|_| {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        });
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
+    /// Right after a submit to `queue`, outside any `with_handle`.
+    fn submitted(self: &std::sync::Arc<Self>, queue: &Queue) {
+        self.sent.fetch_add(1, Ordering::AcqRel);
+        let done = self.done.clone();
+        queue.on_submitted_work_done(move || {
+            done.fetch_add(1, Ordering::AcqRel);
+        });
+
+        let start = std::time::Instant::now();
+        while self.in_flight() > MAX_IN_FLIGHT {
+            self.look();
+            if self.in_flight() <= MAX_IN_FLIGHT || start.elapsed() > MAX_SUBMIT_WAIT {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+
+        if let Some(wake) = self.collector.get_or_init(|| self.start_collector()) {
+            // Full: it is awake or about to be.
+            let _ = wake.try_send(());
+        }
+    }
+
+    /// Asleep until something is submitted. It holds the pace weakly, and ends
+    /// when the queue is gone.
+    fn start_collector(self: &std::sync::Arc<Self>) -> Option<std::sync::mpsc::SyncSender<()>> {
+        let (wake, woken) = std::sync::mpsc::sync_channel::<()>(1);
+        let pace = std::sync::Arc::downgrade(self);
+        let run = move || {
+            while woken.recv().is_ok() {
+                let mut seen = None;
+                loop {
+                    std::thread::sleep(COLLECT_AFTER);
+                    let Some(pace) = pace.upgrade() else { return };
+                    let sent = pace.sent.load(Ordering::Acquire);
+                    // Still submitting: each submit frees what is finished.
+                    if seen.replace(sent) != Some(sent) {
+                        continue;
+                    }
+                    guarded((), || pace.look());
+                    if pace.in_flight() == 0 {
+                        break;
+                    }
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("webgpu-collect".into());
+        thread.spawn(run).ok().map(|_| wake)
+    }
 }
 /// The buffer, and the handle of the device that made it, which
 /// `mapAsync` polls: bgpu calls a mapping back from a device poll.
@@ -399,7 +500,10 @@ fn register_made(made: Option<Option<Made>>) -> Handle {
     made.flatten().map_or(0, |m| (m.0)())
 }
 
-pub struct WGPUCommandBuffer(pub Mutex<Option<CommandBuffer>>);
+/// The commands, and the handle of the encoder that recorded them: `submit`
+/// drops both handles. Until then the finished encoder stays, so using it
+/// again is still reported.
+pub struct WGPUCommandBuffer(pub Mutex<Option<CommandBuffer>>, pub Handle);
 /// A texture and its device, to report errors in calls that name only
 /// the texture (`createView`).
 pub struct WGPUTexture(pub wgpu::Texture, pub Device);
@@ -628,8 +732,9 @@ fn open_device(adapter_handle: Handle, required_features: wgpu::Features, requir
             let lost = std::sync::Arc::new(Lost::default());
             let told = lost.clone();
             device.set_device_lost_callback(move |reason, message| told.tell(reason, message));
+            let pace = Pace::new(device.clone());
             let dev_h = register_handle(WGPUDevice(device, Mutex::new(Vec::new()), lost));
-            let q_h = register_handle(WGPUQueue { queue, device_handle: dev_h });
+            let q_h = register_handle(WGPUQueue { queue, device_handle: dev_h, pace });
             Ok((dev_h, q_h))
         }
         Some(Err(e)) => Err(format!("webgpu requestDevice: {}", e)),
@@ -1969,7 +2074,7 @@ pub extern "C" fn js_webgpu_command_encoder_finish(encoder_handle: Handle) -> Ha
         let Some(cb) = guarded(None, || Some(encoder.finish())) else {
             return None;
         };
-        made(WGPUCommandBuffer(Mutex::new(Some(cb))))
+        made(WGPUCommandBuffer(Mutex::new(Some(cb)), encoder_handle))
     })
     )
 }
@@ -2078,7 +2183,8 @@ pub extern "C" fn js_webgpu_compute_pass_end(pass_handle: Handle) {
 /// `queue.submit(commandBuffers) -> undefined` — synchronous.
 /// `command_buffers_json` is a JSON array of numeric handles, e.g.
 /// `"[123, 456]"`. Each handle is consumed (taken) — submitting twice
-/// is a spec error.
+/// is a spec error. Waits while more than [`MAX_IN_FLIGHT`] submissions are
+/// unfinished.
 ///
 /// # Safety
 ///
@@ -2100,19 +2206,29 @@ pub unsafe extern "C" fn js_webgpu_queue_submit(
     let mut buffers: Vec<CommandBuffer> = Vec::with_capacity(handles.len());
     for h in handles.iter() {
         let mut taken = None;
-        let _ = with_handle::<WGPUCommandBuffer, _, _>(*h, |cb| {
+        let encoder = with_handle::<WGPUCommandBuffer, _, _>(*h, |cb| {
             taken = cb.0.lock().take();
+            cb.1
         });
+        if let Some(encoder) = encoder {
+            drop_handle(encoder);
+            drop_handle(*h);
+        }
         if let Some(cb) = taken {
             buffers.push(cb);
         }
     }
 
-    let _ = with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
+    let sent = with_handle::<WGPUQueue, _, _>(queue_handle, |q| {
         guarded((), || {
             q.queue.submit(buffers);
         });
+        (q.queue.clone(), q.pace.clone())
     });
+    // After the lookup: this may wait, and a lookup keeps its shard locked.
+    if let Some((queue, pace)) = sent {
+        guarded((), || pace.submitted(&queue));
+    }
 }
 
 /// `queue.writeBuffer(buffer, bufferOffset, data) -> undefined` —
