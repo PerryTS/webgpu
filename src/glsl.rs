@@ -612,6 +612,14 @@ fn leaf(module: &naga::Module, layouter: &naga::proc::Layouter, ty: naga::Handle
 
 const POINT_CORNERS: &str = "const vec2 pointCorner_[6] = vec2[6](vec2(-1.0,-1.0), vec2(1.0,-1.0), vec2(-1.0,1.0), vec2(-1.0,1.0), vec2(1.0,-1.0), vec2(1.0,1.0));";
 
+/// `modf`, which naga's GLSL frontend does not have (three.js packs depth with it).
+fn modf() -> String {
+    ["float", "vec2", "vec3", "vec4"]
+        .iter()
+        .map(|t| format!("{t} modf({t} x, out {t} whole) {{ whole = trunc(x); return x - whole; }}\n"))
+        .collect()
+}
+
 /// Translates a WebGL 2 program. With `points`, the vertex shader draws each
 /// point as a quad: 6 vertices per point, attributes stepping per instance.
 pub fn translate(vs: &str, fs: &str, points: bool) -> Result<Translated, String> {
@@ -717,6 +725,12 @@ pub fn translate(vs: &str, fs: &str, points: bool) -> Result<Translated, String>
     }
     let mut fin = String::new();
     for (q, ty, name, arr) in &f.inputs {
+        // Never written by the vertex shader: undefined in WebGL, and Direct3D 12 refuses the
+        // pipeline. A plain variable, which is zero.
+        if !v.outputs.iter().any(|o| &o.2 == name) {
+            fin.push_str(&format!("{ty} {name} {};\n", text(arr)));
+            continue;
+        }
         let q = if is_int(ty) { "flat" } else { q.as_str() };
         fin.push_str(&format!("layout(location={}) {q} in {ty} {name} {};\n", vary(name), text(arr)));
     }
@@ -797,6 +811,9 @@ pub fn translate(vs: &str, fs: &str, points: bool) -> Result<Translated, String>
                 src.push_str(&format!("layout(location={point_coord}) in vec2 pointCoord_;\n"));
                 replace_ident(&mut code, "gl_PointCoord", &lex("pointCoord_"));
             }
+        }
+        if code.iter().any(|t| is(t, "modf")) {
+            src.push_str(&modf());
         }
         src.push_str(&text(&code));
         src.push_str(&tail);
@@ -901,6 +918,19 @@ void main() {
         assert_eq!(offsets(&t), offsets(&plain));
         assert!(t.reflection.point_viewport_offset.unwrap() >= plain.reflection.uniform_size);
         assert!(plain.reflection.point_viewport_offset.is_none());
+    }
+
+    #[test]
+    fn translates_modf() {
+        let fs = FS.replace("float sh =", "float whole; vec2 w2; float part = modf(vW, whole) + modf(vUv, w2).x + whole + w2.y; float sh = part +");
+        translate(VS, &fs, false).unwrap();
+    }
+
+    #[test]
+    fn a_varying_the_vertex_shader_does_not_write_is_no_input() {
+        let fs = FS.replace("varying float vW;", "varying float vW;\nvarying vec3 vUnwritten;").replace("float sh =", "float sh = vUnwritten.x +");
+        let t = translate(VS, &fs, false).unwrap();
+        assert_eq!(t.fragment.matches("@location").count(), 3, "vUv, vW and the color: {}", t.fragment);
     }
 
     #[test]
