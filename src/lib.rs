@@ -71,7 +71,7 @@ use wgpu::{
 
 fn instance() -> &'static Instance {
     static INSTANCE: OnceLock<Instance> = OnceLock::new();
-    INSTANCE.get_or_init(|| Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()))
+    INSTANCE.get_or_init(|| Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()))
 }
 
 unsafe fn read_str(ptr: *const StringHeader) -> Option<String> {
